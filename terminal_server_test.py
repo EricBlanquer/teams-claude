@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import urllib.request
@@ -17,7 +18,7 @@ SERVER = Path(__file__).with_name("terminal_server.py")
 ORIGIN = "https://teams.cloud.microsoft"
 
 
-def start_server():
+def start_server(extra_env=None):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
@@ -25,7 +26,7 @@ def start_server():
         [sys.executable, str(SERVER), "--port", str(port)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        env={**os.environ, "NO_COLOR": "1"},
+        env={**os.environ, "NO_COLOR": "1", **(extra_env or {})},
     )
     for _ in range(50):
         try:
@@ -74,17 +75,64 @@ class TerminalServerTest(unittest.TestCase):
 
     def test_websocket_origin_and_endpoint_are_restricted(self):
         async def exercise():
-            uri = f"ws://127.0.0.1:{self.port}/shell"
-            with self.assertRaises(websockets.exceptions.InvalidStatusCode):
-                async with websockets.connect(uri):
-                    pass
-            with self.assertRaises(websockets.exceptions.InvalidStatusCode):
-                async with websockets.connect(uri, origin="https://example.com"):
-                    pass
+            for path in ("/shell", "/open-url"):
+                uri = f"ws://127.0.0.1:{self.port}{path}"
+                with self.assertRaises(websockets.exceptions.InvalidStatusCode):
+                    async with websockets.connect(uri):
+                        pass
+                with self.assertRaises(websockets.exceptions.InvalidStatusCode):
+                    async with websockets.connect(uri, origin="https://example.com"):
+                        pass
             async with websockets.connect(f"ws://127.0.0.1:{self.port}/other", origin=ORIGIN) as websocket:
                 with self.assertRaises(websockets.exceptions.ConnectionClosedError) as closed:
                     await websocket.recv()
                 self.assertEqual(1008, closed.exception.code)
+        asyncio.run(exercise())
+
+    def test_browser_links_open_without_a_terminal_or_shell_interpretation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            opened = Path(directory, "opened.jsonl")
+            opener = Path(directory, "xdg-open")
+            opener.write_text(
+                "#!/usr/bin/python3\nimport json, os, sys\n"
+                "with open(os.environ['TEST_BROWSER_LOG'], 'a') as output:\n"
+                "    output.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            )
+            opener.chmod(0o700)
+            process, port = start_server({
+                "PATH": directory + os.pathsep + os.environ["PATH"],
+                "TEST_BROWSER_LOG": str(opened),
+            })
+            urls = ["https://example.com/?value=$(printf+INJECTED)&other='quoted'", "http://example.com/"]
+            try:
+                async def exercise():
+                    for url in urls:
+                        async with websockets.connect(f"ws://127.0.0.1:{port}/open-url", origin=ORIGIN) as websocket:
+                            await websocket.send(json.dumps({"url": url}))
+                            await asyncio.wait_for(websocket.wait_closed(), 2)
+                            self.assertEqual(1000, websocket.close_code)
+                    for _ in range(100):
+                        if opened.exists() and len(opened.read_text().splitlines()) == len(urls):
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertCountEqual([json.loads(line) for line in opened.read_text().splitlines()], [[url] for url in urls])
+                asyncio.run(exercise())
+            finally:
+                process.terminate()
+                process.communicate(timeout=5)
+
+    def test_browser_links_reject_invalid_payloads_and_non_web_schemes(self):
+        async def exercise():
+            messages = [
+                "invalid JSON", "[]", json.dumps({"url": None}), json.dumps({"url": 42}),
+                json.dumps({"url": "javascript:alert(1)"}), json.dumps({"url": "file:///tmp/test"}),
+                json.dumps({"url": "https://"}), json.dumps({"url": "https://example.com/\ncommand"}),
+            ]
+            for message in messages:
+                async with websockets.connect(f"ws://127.0.0.1:{self.port}/open-url", origin=ORIGIN) as websocket:
+                    await websocket.send(message)
+                    await asyncio.wait_for(websocket.wait_closed(), 2)
+                    self.assertEqual(1008, websocket.close_code)
         asyncio.run(exercise())
 
     def test_invalid_initialization_is_rejected(self):

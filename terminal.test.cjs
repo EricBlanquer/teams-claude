@@ -58,7 +58,7 @@ function environment(savedProvider, legacy = false) {
         onData(handler) { this.input = handler; }
     }
     class WebSocket {
-        constructor() { this.readyState = 0; this.sent = []; sockets.push(this); }
+        constructor(url) { this.url = url; this.readyState = 0; this.sent = []; sockets.push(this); }
         open() { this.readyState = 1; this.onopen(); }
         send(message) { this.sent.push(JSON.parse(message)); }
         close() { this.readyState = 3; this.closed = true; }
@@ -79,20 +79,30 @@ function environment(savedProvider, legacy = false) {
     return { context, elements, sockets, terminals, openedLinks, storage, listeners, document };
 }
 
-test('both assistants open OSC 8 and detected web links directly in the browser', () => {
+test('both assistants send simple and Ctrl-clicked links to the local browser opener', () => {
     const env = environment();
     env.context.__teamsAssistantTerminals.activate('claude', false);
     for (const terminal of env.terminals) {
+        const firstLinkSocket = env.sockets.length;
         const handler = terminal.options.linkHandler;
         assert.equal(typeof handler?.activate, 'function');
         assert.notEqual(handler.allowNonHttpProtocols, true);
-        handler.activate({}, 'https://help.webex.com/article/5mgmmb');
-        terminal.addons[1].activate({}, 'http://example.com/');
-        assert.deepEqual(env.openedLinks.splice(0), [
-            ['https://help.webex.com/article/5mgmmb', '_blank', 'noopener,noreferrer'],
-            ['http://example.com/', '_blank', 'noopener,noreferrer'],
+        for (const ctrlKey of [false, true]) {
+            handler.activate({ctrlKey}, 'https://help.webex.com/article/5mgmmb');
+            env.sockets.at(-1).open();
+            terminal.addons[1].activate({ctrlKey}, 'http://example.com/');
+            env.sockets.at(-1).open();
+        }
+        const linkSockets = env.sockets.slice(firstLinkSocket);
+        assert.ok(linkSockets.every(socket => socket.url === 'ws://localhost:__TERMINAL_PORT__/open-url'));
+        assert.deepEqual(linkSockets.flatMap(socket => socket.sent), [
+            {url: 'https://help.webex.com/article/5mgmmb'},
+            {url: 'http://example.com/'},
+            {url: 'https://help.webex.com/article/5mgmmb'},
+            {url: 'http://example.com/'},
         ]);
     }
+    assert.deepEqual(env.openedLinks, []);
 });
 
 test('switching retains both terminals, output and input routing', () => {

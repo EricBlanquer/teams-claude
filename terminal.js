@@ -10,7 +10,13 @@
     }
 
     function openLink(event, uri) {
-        window.open(uri, '_blank', 'noopener,noreferrer');
+        var linkSocket = new WebSocket('ws://localhost:__TERMINAL_PORT__/open-url');
+        linkSocket.onopen = function() {
+            linkSocket.send(JSON.stringify({url: uri}));
+        };
+        linkSocket.onclose = function(event) {
+            if (event.code !== 1000) console.error('[Terminal] Could not open link in the default browser');
+        };
     }
 
     function registerPanel(provider, panel, toggle, focus) {

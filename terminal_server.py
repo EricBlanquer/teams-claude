@@ -13,6 +13,7 @@ import signal
 import struct
 import termios
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import websockets
 
@@ -20,6 +21,8 @@ import websockets
 ORIGIN = "https://teams.cloud.microsoft"
 MAX_MESSAGE_SIZE = 1024 * 1024
 MAX_COMMAND_SIZE = 16384
+MAX_URL_SIZE = 16384
+BROWSER_WAITERS = set()
 HEALTH_RESPONSE = b"ready " + hashlib.sha256(Path(__file__).read_bytes()).hexdigest().encode() + b"\n"
 
 
@@ -136,7 +139,40 @@ async def stop_terminal(pid):
         pass
 
 
+async def open_browser_link(websocket):
+    try:
+        message = json.loads(await asyncio.wait_for(websocket.recv(), 10))
+        url = message.get("url")
+        if not isinstance(url, str) or not 0 < len(url) <= MAX_URL_SIZE:
+            raise ValueError("Invalid URL")
+        if any(ord(character) < 32 or ord(character) == 127 for character in url):
+            raise ValueError("Invalid URL")
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("Invalid URL")
+        process = await asyncio.create_subprocess_exec(
+            "xdg-open", url,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        waiter = asyncio.create_task(process.wait())
+        BROWSER_WAITERS.add(waiter)
+        waiter.add_done_callback(BROWSER_WAITERS.discard)
+    except (asyncio.TimeoutError, TypeError, ValueError, AttributeError, websockets.ConnectionClosed):
+        await websocket.close(code=1008, reason="Invalid browser link")
+        return
+    except OSError:
+        await websocket.close(code=1011, reason="Could not open browser")
+        return
+    await websocket.close()
+
+
 async def handle_terminal(websocket, path):
+    if path == "/open-url":
+        await open_browser_link(websocket)
+        return
     if path != "/shell":
         await websocket.close(code=1008, reason="Invalid endpoint")
         return
