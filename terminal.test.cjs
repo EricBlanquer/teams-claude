@@ -9,6 +9,7 @@ function environment(savedProvider, legacy = false) {
     const elements = [];
     const sockets = [];
     const terminals = [];
+    const openedLinks = [];
     const listeners = {};
     const storage = new Map([['teams-terminal-provider', savedProvider]]);
     function element(tag = 'div') {
@@ -47,8 +48,8 @@ function environment(savedProvider, legacy = false) {
         toggle.onclick = () => { toggle.clicked = true; };
     }
     class Terminal {
-        constructor() { this.cols = 80; this.rows = 24; this.output = ''; terminals.push(this); }
-        loadAddon() {}
+        constructor(options) { this.options = options; this.addons = []; this.cols = 80; this.rows = 24; this.output = ''; terminals.push(this); }
+        loadAddon(addon) { this.addons.push(addon); }
         open() {}
         focus() { this.focused = true; }
         dispose() { this.disposed = true; }
@@ -65,17 +66,34 @@ function environment(savedProvider, legacy = false) {
     const context = {
         document, console, Terminal, WebSocket,
         FitAddon: { FitAddon: class { fit() {} } },
-        WebLinksAddon: { WebLinksAddon: class {} },
+        WebLinksAddon: { WebLinksAddon: class { constructor(handler) { this.activate = handler; } } },
         ResizeObserver: class { observe() {} },
         localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
         addEventListener: (name, handler) => { listeners[name] = handler; },
         setTimeout() {}, clearTimeout() {},
+        open: (...args) => { openedLinks.push(args); },
     };
     context.window = context;
     vm.createContext(context);
     vm.runInContext(source, context);
-    return { context, elements, sockets, terminals, storage, listeners, document };
+    return { context, elements, sockets, terminals, openedLinks, storage, listeners, document };
 }
+
+test('both assistants open OSC 8 and detected web links directly in the browser', () => {
+    const env = environment();
+    env.context.__teamsAssistantTerminals.activate('claude', false);
+    for (const terminal of env.terminals) {
+        const handler = terminal.options.linkHandler;
+        assert.equal(typeof handler?.activate, 'function');
+        assert.notEqual(handler.allowNonHttpProtocols, true);
+        handler.activate({}, 'https://help.webex.com/article/5mgmmb');
+        terminal.addons[1].activate({}, 'http://example.com/');
+        assert.deepEqual(env.openedLinks.splice(0), [
+            ['https://help.webex.com/article/5mgmmb', '_blank', 'noopener,noreferrer'],
+            ['http://example.com/', '_blank', 'noopener,noreferrer'],
+        ]);
+    }
+});
 
 test('switching retains both terminals, output and input routing', () => {
     const env = environment();

@@ -9,6 +9,10 @@
         return "'" + value.replace(/'/g, "'\\''") + "'";
     }
 
+    function openLink(event, uri) {
+        window.open(uri, '_blank', 'noopener,noreferrer');
+    }
+
     function registerPanel(provider, panel, toggle, focus) {
         var header = panel.children[1];
         var buttons = header.lastElementChild;
@@ -330,14 +334,13 @@ function createTerminal(provider) {
                 brightBlue: '#89b4fa', brightMagenta: '#f5c2e7', brightCyan: '#94e2d5', brightWhite: '#a6adc8'
             },
             fontFamily: '"Cascadia Code", "Fira Code", Consolas, monospace',
-            fontSize: 13, cursorBlink: true, scrollback: 5000, convertEol: false
+            fontSize: 13, cursorBlink: true, scrollback: 5000, convertEol: false,
+            linkHandler: {activate: openLink}
         });
 
         fitAddon = new window.FitAddon.FitAddon();
         term.loadAddon(fitAddon);
-        var webLinksAddon = new window.WebLinksAddon.WebLinksAddon(function(event, uri) {
-            window.open(uri, '_blank');
-        });
+        var webLinksAddon = new window.WebLinksAddon.WebLinksAddon(openLink);
         term.loadAddon(webLinksAddon);
         term.open(termContainer);
         fitTerminal();

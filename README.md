@@ -91,6 +91,7 @@ The terminal sends Alt+Up explicitly because xterm.js otherwise maps it to Ctrl+
 - Resizable by dragging the top edge
 - Panel height saved in localStorage across sessions
 - Image paste from clipboard (saved to `/tmp/` and path sent to Codex)
+- HTTP(S) links in both terminals open directly in the default browser, including OSC 8 hyperlinks printed by the assistants
 - Graceful Teams shutdown (saves window position/size)
 - Auto-detection of Teams installation (deb or flatpak)
 - Background injection (Teams is usable while the terminal loads)
