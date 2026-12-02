@@ -263,8 +263,8 @@ class ReadableOutputTest(unittest.TestCase):
             directory = Path(root) / "files"
             result = teams_graph.readable_messages(conversation, file_directory=directory)
             run.assert_called_once_with({"action": "files", "files": [
-                {"driveId": "b!d", "itemId": "I1", "authorId": "a1"}, {"driveId": "b!d", "itemId": "I2", "authorId": "a1"},
-                {"driveId": None, "itemId": None, "authorId": None},
+                {"driveId": "b!d", "itemId": "I1", "authorId": "a1", "shareUrl": None}, {"driveId": "b!d", "itemId": "I2", "authorId": "a1", "shareUrl": None},
+                {"driveId": None, "itemId": None, "authorId": None, "shareUrl": None},
             ]})
             self.assertEqual([message.get("files") for message in result["messages"]], [
                 [
@@ -277,6 +277,16 @@ class ReadableOutputTest(unittest.TestCase):
             self.assertEqual((directory / "1-ICP-1_labqa.log").read_bytes(), bytes([0, 1, 2]))
             self.assertEqual((directory / "___3-c.txt").read_bytes(), bytes([255]))
             self.assertEqual(sorted(path.name for path in directory.iterdir()), ["1-ICP-1_labqa.log", "___3-c.txt"])
+
+    def test_passes_sharing_links_to_the_file_downloader(self):
+        share_url = "https://tenant-my.sharepoint.com/:t:/g/personal/alice/shared"
+        conversation = {"messages": [{"id": "1", "text": "file", "files": [
+            {"name": "support.md", "shareUrl": share_url, "authorId": "a1"},
+        ]}]}
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(teams_graph, "run", return_value=[{"data": "aGk="}]) as run:
+            result = teams_graph.readable_messages(conversation, file_directory=Path(root))
+            self.assertEqual(run.call_args.args[0]["files"][0].get("shareUrl"), share_url)
+            self.assertEqual(Path(result["messages"][0]["files"][0]["file"]).read_bytes(), b"hi")
 
     def test_keeps_attached_file_names_inside_the_directory(self):
         conversation = {"messages": [{"id": "1", "time": None, "text": "a", "files": [{"name": "../../etc/x y.txt", "driveId": "b!d", "itemId": "I1"}]}]}
@@ -477,7 +487,7 @@ class MainTest(unittest.TestCase):
             self.assertEqual(teams_graph.main(["read", "48:notes", "--files", root]), 0)
             self.assertEqual(run.call_args_list, [
                 mock.call({"action": "read", "conversationId": "48:notes", "threadId": None, "messageId": None, "limit": 30}),
-                mock.call({"action": "files", "files": [{"driveId": "b!d", "itemId": "I1", "authorId": "a1"}]}),
+                mock.call({"action": "files", "files": [{"driveId": "b!d", "itemId": "I1", "authorId": "a1", "shareUrl": None}]}),
             ])
             saved = Path(root).resolve() / "1-run.log"
             self.assertEqual(json.loads(stdout.getvalue())["messages"], [

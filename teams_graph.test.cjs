@@ -1688,6 +1688,61 @@ function attachment(driveId, itemId, authorId = AUTHOR_ID) {
     return {driveId, itemId, authorId};
 }
 
+test('downloads an attachment identified only by its SharePoint sharing link', async () => {
+    const shareUrl = 'https://tenant-my.sharepoint.com/:t:/g/personal/alice/équipe?email=eric%40example.com';
+    const sharedItem = `${GRAPH}/shares/u!${Buffer.from(shareUrl).toString('base64url')}/driveItem`;
+    const drive = 'b!drive-1';
+    const item = fileItemUrl(drive, 'ITEM1');
+    const env = environment({
+        credentials: [...VALID_TOKENS, accessToken('files-token', NOW_SECONDS + 3600, 'https://graph.microsoft.com/Files.ReadWrite.All')],
+        routes: {
+            [`GET ${messagesUrl(CHAT_ID)}`]: jsonResponse(200, {messages: [message('1', {
+                from: `${CHAT_SERVICE}/v1/users/ME/contacts/8:orgid:${AUTHOR_ID}`,
+                properties: {files: JSON.stringify([{
+                    fileName: 'support.md', sharepointIds: null, fileInfo: {itemId: 'ITEM1', shareUrl},
+                }])},
+            })]}),
+            [`GET ${sharedItem}`]: jsonResponse(200, {id: 'ITEM1', parentReference: {driveId: drive}}),
+            [`GET ${item}`]: jsonResponse(200, {size: 2, createdBy: {user: {id: AUTHOR_ID}}}),
+            [`GET ${item}/content`]: fileResponse(200, [[104, 105]]),
+        },
+    });
+    const read = await env.teamsGraph({action: 'read', conversationId: CHAT_ID});
+    assert.equal(read.ok, true, read.error);
+    const start = env.requests.length;
+    const outcome = await env.teamsGraph({action: 'files', files: read.result.messages[0].files});
+    assert.deepEqual(plain(outcome), {ok: true, result: [{data: Buffer.from('hi').toString('base64')}]});
+    assert.deepEqual(env.requests.slice(start).map(request => [request.url, request.headers.Authorization]), [
+        `${sharedItem}?$select=id,parentReference`, `${item}?$select=size,createdBy`, `${item}/content`,
+    ].map(url => [url, 'Bearer files-token']));
+});
+
+test('validates sharing links and resolved identifiers before downloading', async () => {
+    const shareUrl = 'https://tenant.sharepoint.com/:t:/s/team/shared';
+    const sharedItem = `${GRAPH}/shares/u!${Buffer.from(shareUrl).toString('base64url')}/driveItem`;
+    const credentials = [...VALID_TOKENS, accessToken('files-token', NOW_SECONDS + 3600, 'https://graph.microsoft.com/Files.ReadWrite.All')];
+    const invalid = environment({credentials});
+    const outcome = await invalid.teamsGraph({action: 'files', files: [
+        {shareUrl, authorId: ''}, {shareUrl: 'http://tenant.sharepoint.com/file', authorId: AUTHOR_ID},
+        {shareUrl: 'https://tenant.sharepoint.com.evil.example/file', authorId: AUTHOR_ID},
+        {shareUrl: 'https://tenant.sharepoint.com@evil.example/file', authorId: AUTHOR_ID},
+    ]});
+    assert.deepEqual(plain(outcome), {ok: true, result: Array(4).fill({error: 'Not a OneDrive or SharePoint file'})});
+    assert.deepEqual(invalid.requests, []);
+    for (const resolved of [{}, {id: 'ITEM1'}, {id: '../../me', parentReference: {driveId: 'b!drive'}},
+        {id: 'ITEM1', parentReference: {driveId: '../../me'}}]) {
+        const env = environment({credentials, routes: {[`GET ${sharedItem}`]: jsonResponse(200, resolved)}});
+        const answer = await env.teamsGraph({action: 'files', files: [{shareUrl, authorId: AUTHOR_ID}]});
+        assert.deepEqual(plain(answer), {ok: true, result: [{error: 'Not a OneDrive or SharePoint file'}]});
+        assert.equal(env.requests.length, 1);
+    }
+    const missing = environment({credentials, routes: {[`GET ${sharedItem}`]: jsonResponse(404, {error: {code: 'itemNotFound'}})}});
+    const answer = await missing.teamsGraph({action: 'files', files: [{shareUrl, authorId: AUTHOR_ID}]});
+    assert.equal(answer.ok, true);
+    assert.match(answer.result[0].error, /Teams file download failed: Graph GET .* HTTP 404 itemNotFound/);
+    assert.equal(missing.requests.length, 1);
+});
+
 test('downloads the attached files of their author with the Graph files token, one after the other', async () => {
     const drive = 'b!EZ7z-ihQ_RhU';
     const cancelled = [];

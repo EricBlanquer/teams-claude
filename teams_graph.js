@@ -74,8 +74,10 @@
     var BASE64_CHUNK_SIZE = 0x8000;
     var DRIVE_ID_PATTERN = /^b![\w-]+$/;
     var DRIVE_ITEM_ID_PATTERN = /^[A-Za-z0-9]+$/;
+    var SHAREPOINT_URL_PATTERN = /^https:\/\/[a-z0-9-]+\.sharepoint\.com\//i;
     var AUTHOR_ID_PATTERN = /\/contacts\/8:orgid:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
     var FILE_METADATA = '?$select=size,createdBy';
+    var FILE_REFERENCE_METADATA = '?$select=id,parentReference';
     var MAX_FILE_BYTES = 20 * 1024 * 1024;
     var CONFIRMATION_DIALOG_ID = 'teams-assistant-send-confirmation';
     var CONFIRMATION_TITLE_ID = CONFIRMATION_DIALOG_ID + '-title';
@@ -443,9 +445,10 @@
         if (!name) return null;
         var driveId = file.sharepointIds && file.sharepointIds.driveId;
         var itemId = file.fileInfo && file.fileInfo.itemId;
-        return driveId && itemId && author
-            ? {name: name, driveId: String(driveId), itemId: String(itemId), authorId: author}
-            : {name: name};
+        if (!author) return {name: name};
+        if (driveId && itemId) return {name: name, driveId: String(driveId), itemId: String(itemId), authorId: author};
+        var shareUrl = file.fileInfo && file.fileInfo.shareUrl;
+        return shareUrl ? {name: name, shareUrl: String(shareUrl), authorId: author} : {name: name};
     }
 
     function messageSummary(message, me) {
@@ -590,9 +593,17 @@
         var driveId = String((file && file.driveId) || '');
         var itemId = String((file && file.itemId) || '');
         var author = String((file && file.authorId) || '').toLowerCase();
-        if (!DRIVE_ID_PATTERN.test(driveId) || !DRIVE_ITEM_ID_PATTERN.test(itemId) || !author) return {error: 'Not a OneDrive or SharePoint file'};
-        var itemUrl = GRAPH_URL + '/drives/' + encodeURIComponent(driveId) + '/items/' + encodeURIComponent(itemId);
+        var shareUrl = String((file && file.shareUrl) || '');
+        if (!author) return {error: 'Not a OneDrive or SharePoint file'};
         try {
+            if ((!driveId || !itemId) && SHAREPOINT_URL_PATTERN.test(shareUrl)) {
+                var shareId = 'u!' + base64(new TextEncoder().encode(shareUrl)).replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+                var shared = await graphRequest(token, 'GET', '/shares/' + shareId + '/driveItem' + FILE_REFERENCE_METADATA);
+                driveId = String((shared.parentReference && shared.parentReference.driveId) || '');
+                itemId = String(shared.id || '');
+            }
+            if (!DRIVE_ID_PATTERN.test(driveId) || !DRIVE_ITEM_ID_PATTERN.test(itemId)) return {error: 'Not a OneDrive or SharePoint file'};
+            var itemUrl = GRAPH_URL + '/drives/' + encodeURIComponent(driveId) + '/items/' + encodeURIComponent(itemId);
             var metadata = await graphRequest(token, 'GET', itemUrl + FILE_METADATA);
             var creator = metadata.createdBy && metadata.createdBy.user && metadata.createdBy.user.id;
             if (String(creator || '').toLowerCase() !== author) return {error: 'Teams file was not created by the author of the message'};

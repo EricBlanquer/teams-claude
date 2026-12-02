@@ -109,4 +109,7 @@ The terminal sends Alt+Up explicitly because xterm.js otherwise maps it to Ctrl+
 
 Both assistants use their regular permission settings, including when resuming a session. Claude Code receives the same Teams instructions and Chrome DevTools endpoint as Codex.
 
+When Teams supplies a SharePoint sharing link without a drive identifier, `read --files` resolves the link through [Microsoft Graph](https://learn.microsoft.com/en-us/graph/api/shares-get?view=graph-rest-1.0) before checking the file creator and downloading its content.
+The Graph token stays inside the Teams page and is sent only to Graph, and this path needs no interaction with the download menu or save dialog.
+
 Validation: `python3 -m unittest terminal_server_test.py teams_graph_test.py`, `node --test terminal.test.cjs teams_graph.test.cjs`, and `bash -n teams-claude.sh`.
