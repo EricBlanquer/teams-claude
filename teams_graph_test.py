@@ -3,6 +3,7 @@ import contextlib
 import http
 import io
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -451,10 +452,19 @@ class MainTest(unittest.TestCase):
         run.assert_not_called()
 
     def test_prints_the_conversation_of_the_request(self):
-        code, stdout, _, run = self.run_main(["current"], answer={"title": "Alice"})
+        with mock.patch.dict(os.environ):
+            os.environ.pop(teams_graph.SESSION_CONVERSATION_VARIABLE, None)
+            code, stdout, _, run = self.run_main(["current"], answer={"title": "Alice"})
         self.assertEqual(code, 0)
         run.assert_called_once_with({"action": "current"})
         self.assertEqual(json.loads(stdout), {"title": "Alice"})
+
+    def test_prints_the_conversation_of_the_assistant_session(self):
+        with mock.patch.dict(os.environ, {teams_graph.SESSION_CONVERSATION_VARIABLE: "19:a@thread.v2"}):
+            code, stdout, _, run = self.run_main(["current"], answer={"source": "session", "title": "Projet"})
+        self.assertEqual(code, 0)
+        run.assert_called_once_with({"action": "current", "conversationId": "19:a@thread.v2"})
+        self.assertEqual(json.loads(stdout), {"source": "session", "title": "Projet"})
 
     def test_lists_conversations_with_a_query(self):
         answer = [{"title": "Marie Boudet", "lastActivity": None}]

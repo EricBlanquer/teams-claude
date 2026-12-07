@@ -7,6 +7,7 @@ import binascii
 import html
 import json
 import mimetypes
+import os
 import re
 import sys
 import time
@@ -20,6 +21,7 @@ import websockets
 
 
 CDP_URL = "http://127.0.0.1:9333"
+SESSION_CONVERSATION_VARIABLE = "TEAMS_CONVERSATION_ID"
 TEAMS_HOSTS = {"teams.cloud.microsoft", "teams.microsoft.com"}
 PAGE_SCRIPT = Path(__file__).with_name("teams_graph.js")
 SCRIPT_PATH_PLACEHOLDER = '"__TEAMS_GRAPH_SCRIPT__"'
@@ -534,7 +536,9 @@ def add_message_arguments(command):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Read and post Teams messages by thread id with the signed-in Teams session")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("current", help="print the conversation displayed when the user submitted the request")
+    commands.add_parser(
+        "current", help="print the conversation of this assistant session, or the one displayed when the user submitted the request",
+    )
     chats = commands.add_parser("chats", help="list recent conversations with their thread id, most recent first")
     chats.add_argument("--query", default="", help="keep conversations whose title contains every word of QUERY")
     chats.add_argument("--limit", type=positive_integer, default=DEFAULT_CONVERSATION_LIMIT)
@@ -569,6 +573,8 @@ def main(argv=None):
     try:
         if args.command == "current":
             request = {"action": "current"}
+            if os.environ.get(SESSION_CONVERSATION_VARIABLE):
+                request["conversationId"] = os.environ[SESSION_CONVERSATION_VARIABLE]
         elif args.command == "chats":
             request = {"action": "chats", "query": args.query, "limit": args.limit}
         elif args.command == "read":

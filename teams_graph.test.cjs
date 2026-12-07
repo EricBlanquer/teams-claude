@@ -636,6 +636,27 @@ test('refuses ambiguous or missing displayed conversations', async () => {
     assert.equal(several.error, `Several Teams conversations are displayed: ${CHAT_ID}, ${CHANNEL_ID}`);
 });
 
+test('describes the conversation of an assistant session through the chat service, whatever is displayed', async () => {
+    const env = environment({elements: [threadElement(CHANNEL_ID, 'Channel')], title: {innerText: 'Général'}});
+    env.press({target: terminalTarget()});
+    const outcome = await env.teamsGraph({action: 'current', conversationId: CHAT_ID});
+    assert.deepEqual(plain(outcome), {
+        ok: true, result: {source: 'session', kind: 'chat', conversationId: CHAT_ID, threadType: 'Chat', title: 'Projet'},
+    });
+    const missing = environment({conversations: [], routes: {[`GET ${conversationUrl(CHAT_ID)}`]: jsonResponse(404, {message: 'Not found'})}});
+    const unknown = await missing.teamsGraph({action: 'current', conversationId: CHAT_ID});
+    assert.match(unknown.error, /^Teams chat service GET .* failed with HTTP 404: Not found$/);
+});
+
+test('exposes the displayed conversation to the assistant terminals', () => {
+    const env = environment({elements: [threadElement(CHAT_ID, 'GroupChat')], title: {innerText: 'Projet'}});
+    assert.deepEqual(plain(env.window.__teamsAssistantDisplayedConversation()), {
+        kind: 'chat', conversationId: CHAT_ID, threadType: 'GroupChat', title: 'Projet',
+    });
+    env.setDisplayed([], null);
+    assert.throws(() => env.window.__teamsAssistantDisplayedConversation(), /^Error: No Teams conversation with a compose box is displayed$/);
+});
+
 function terminalTarget(inside = true) {
     return {closest: selector => (inside && selector === '[id$="-terminal-panel"]' ? {} : null)};
 }

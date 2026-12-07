@@ -9,6 +9,7 @@
 # Usage:
 #   ./teams-claude.sh                              # Normal mode
 #   TEAMS_TERMINAL_PORT=4000 ./teams-claude.sh     # Custom port
+#   TEAMS_CLAUDE_THREAD_SESSIONS=0 ./teams-claude.sh  # One Claude session for all conversations
 #
 # Keyboard shortcuts (in Teams):
 #   Ctrl+`  — Toggle terminal panel
@@ -557,6 +558,7 @@ async def inject():
         final_js = TERMINAL_JS.replace("__TEAMS_DIR__", TEAMS_DIR)
         final_js = final_js.replace("__USER_HOME__", os.path.expanduser("~"))
         final_js = final_js.replace("__TERMINAL_PORT__", os.environ.get("TEAMS_TERMINAL_PORT", "3001"))
+        final_js = final_js.replace("__THREAD_SESSIONS__", "0" if os.environ.get("TEAMS_CLAUDE_THREAD_SESSIONS") == "0" else "1")
         result = await evaluate(ws, final_js)
         if "exceptionDetails" in result.get("result", {}):
             desc = result["result"]["exceptionDetails"].get("exception", {}).get("description", "unknown")

@@ -39,6 +39,7 @@
     var TERMINAL_PANEL_SELECTOR = '[id$="-terminal-panel"]';
     var PROMPT_CAPTURE = '__teamsAssistantPromptConversation';
     var PROMPT_HANDLER = '__teamsAssistantPromptHandler';
+    var DISPLAYED_CONVERSATION = '__teamsAssistantDisplayedConversation';
     var TEAMS_GRAPH_SCRIPT = "__TEAMS_GRAPH_SCRIPT__";
     var MESSAGE_ACTIONS_SELECTOR = '[data-tid="message-actions-container"]';
     var MORE_ACTIONS_SELECTOR = '[data-tid="message-actions-more"]';
@@ -1044,6 +1045,10 @@
         return conversation;
     }
 
+    async function sessionConversation(conversationId) {
+        return Object.assign({source: 'session'}, publicTarget(await conversationTarget(await teamsClients(), conversationId)));
+    }
+
     function shellQuote(value) {
         return "'" + value.replace(/'/g, "'\\''") + "'";
     }
@@ -1154,12 +1159,15 @@
         addMessageLinkItems(document.body);
     }
 
+    window[DISPLAYED_CONVERSATION] = displayedConversation;
     installPromptCapture();
     installMessageLinks();
 
     return async function teamsGraph(request) {
         try {
-            if (request.action === 'current') return {ok: true, result: requestConversation()};
+            if (request.action === 'current') {
+                return {ok: true, result: request.conversationId ? await sessionConversation(request.conversationId) : requestConversation()};
+            }
             if (request.action === 'chats') return {ok: true, result: await listConversations(request)};
             if (request.action === 'read') return {ok: true, result: await readMessages(request)};
             if (request.action === 'images') return {ok: true, result: await downloadImages(request)};

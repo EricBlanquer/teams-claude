@@ -2,6 +2,19 @@
     if (window.__teamsAssistantTerminals) return;
     var PROVIDERS = ['codex', 'claude'];
     var STORAGE_KEY = 'teams-terminal-provider';
+    var THREAD_SESSIONS_ENABLED = '__THREAD_SESSIONS__' !== '0';
+    var THREAD_SESSIONS_KEY = 'teams-claude-thread-sessions';
+    var DISPLAYED_CONVERSATION = '__teamsAssistantDisplayedConversation';
+    var CONVERSATION_VARIABLE = 'TEAMS_CONVERSATION_ID';
+    var GENERAL_SLOT = 'general';
+    var CONVERSATION_POLL_MS = 1000;
+    var MAX_LIVE_SESSIONS = 8;
+    var IDLE_SESSION_MS = 120000;
+    var MAX_STORED_THREADS = 200;
+    var SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    var STATUS_CONNECTING = '#f9e2af';
+    var STATUS_CONNECTED = '#a6e3a1';
+    var STATUS_DISCONNECTED = '#ff6b6b';
     var panels = {};
     var activeProvider = 'codex';
 
@@ -19,7 +32,40 @@
         };
     }
 
-    function registerPanel(provider, panel, toggle, focus) {
+    function storedThreadSessions() {
+        try {
+            var sessions = JSON.parse(localStorage.getItem(THREAD_SESSIONS_KEY) || '{}');
+            return sessions && typeof sessions === 'object' && !Array.isArray(sessions) ? sessions : {};
+        } catch (ex) {
+            return {};
+        }
+    }
+
+    function storedSessionId(key) {
+        var entry = storedThreadSessions()[key];
+        return entry && SESSION_ID_PATTERN.test(entry.sessionId) ? entry.sessionId : null;
+    }
+
+    function rememberSession(key, title, sessionId) {
+        var sessions = storedThreadSessions();
+        sessions[key] = {sessionId: sessionId, title: title, usedAt: Date.now()};
+        var keys = Object.keys(sessions).sort(function(first, second) { return (sessions[second].usedAt || 0) - (sessions[first].usedAt || 0); });
+        keys.slice(MAX_STORED_THREADS).forEach(function(old) { delete sessions[old]; });
+        localStorage.setItem(THREAD_SESSIONS_KEY, JSON.stringify(sessions));
+        return sessionId;
+    }
+
+    function displayedConversation() {
+        var read = window[DISPLAYED_CONVERSATION];
+        if (typeof read !== 'function') return null;
+        try {
+            return read();
+        } catch (ex) {
+            return null;
+        }
+    }
+
+    function registerPanel(provider, panel, toggle, focus, follow) {
         var header = panel.children[1];
         var buttons = header.lastElementChild;
         var target = provider === 'codex' ? 'claude' : 'codex';
@@ -37,7 +83,7 @@
         };
         button.ondblclick = function(event) { event.stopPropagation(); };
         buttons.prepend(button);
-        panels[provider] = {panel: panel, toggle: toggle, focus: focus};
+        panels[provider] = {panel: panel, toggle: toggle, focus: focus, follow: follow};
         var close = Array.from(buttons.children).find(function(child) { return child.title === 'Close'; });
         if (close && close.onclick) {
             var originalClose = close.onclick;
@@ -60,6 +106,7 @@
             entry.panel.style.display = selected ? 'flex' : 'none';
             entry.toggle.style.display = selected && parseInt(entry.panel.style.height) === 0 ? 'flex' : 'none';
         });
+        if (panels[provider].follow) panels[provider].follow();
         localStorage.setItem(STORAGE_KEY, provider);
         if (focus) panels[provider].focus();
     }
@@ -76,6 +123,7 @@
 function createTerminal(provider) {
     var panelId = provider + '-terminal-panel';
     var label = provider === 'claude' ? 'Claude' : 'Codex';
+    var threaded = THREAD_SESSIONS_ENABLED && provider === 'claude';
     if (document.getElementById(panelId)) return;
 
     var TERMINAL_HOST = 'ws://localhost:__TERMINAL_PORT__/shell';
@@ -123,13 +171,13 @@ function createTerminal(provider) {
 
     var titleSpan = document.createElement('span');
     titleSpan.textContent = label + ' Terminal';
-    titleSpan.style.fontWeight = 'bold';
+    titleSpan.style.cssText = 'font-weight:bold;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
 
     var statusDot = document.createElement('span');
-    statusDot.style.cssText = 'width:8px;height:8px;border-radius:50%;background:#ff6b6b;margin-left:8px;display:inline-block;';
+    statusDot.style.cssText = 'width:8px;height:8px;border-radius:50%;background:' + STATUS_DISCONNECTED + ';margin-left:8px;display:inline-block;';
 
     var titleLeft = document.createElement('div');
-    titleLeft.style.cssText = 'display:flex;align-items:center;';
+    titleLeft.style.cssText = 'display:flex;align-items:center;min-width:0;';
     titleLeft.appendChild(titleSpan);
     titleLeft.appendChild(statusDot);
 
@@ -145,7 +193,7 @@ function createTerminal(provider) {
             'border-radius:3px;padding:1px 8px;font-size:12px;line-height:18px;display:inline-flex;align-items:center;justify-content:center;outline:none;';
         b.onmouseenter = function() { b.style.background = '#444'; };
         b.onmouseleave = function() { b.style.background = 'none'; };
-        b.onmouseup = function() { setTimeout(function() { if (term && activeProvider === provider) term.focus(); }, 50); };
+        b.onmouseup = function() { setTimeout(focusTerminal, 50); };
         return b;
     }
 
@@ -155,7 +203,7 @@ function createTerminal(provider) {
         answerBtn.onclick = function(e) {
             e.stopPropagation();
             sendAltUp();
-            if (term) term.focus();
+            focusTerminal();
         };
         btnContainer.appendChild(answerBtn);
     }
@@ -201,14 +249,128 @@ function createTerminal(provider) {
 
     var isOpen = false;
     var panelHeight = parseInt(localStorage.getItem('codex-terminal-height') || localStorage.getItem('claude-terminal-height')) || 350;
-    var term = null;
-    var fitAddon = null;
-    var ws = null;
+    var slots = {};
+    var current = null;
+    var followTimer = null;
+
+    function sendInput(slot, data) {
+        if (slot && slot.ws && slot.ws.readyState === 1) {
+            slot.ws.send(JSON.stringify({ type: 'input', data: data }));
+        }
+    }
 
     function sendAltUp() {
-        if (ws && ws.readyState === 1) {
-            ws.send(JSON.stringify({ type: 'input', data: '\x1b[1;3A' }));
+        sendInput(current, '\x1b[1;3A');
+    }
+
+    function focusTerminal() {
+        if (!current || activeProvider !== provider) return;
+        if (current.term) current.term.focus();
+        else if (current.startButton) current.startButton.focus();
+    }
+
+    function setStatus(slot, color) {
+        slot.status = color;
+        if (slot === current) statusDot.style.background = color;
+    }
+
+    function slotFor(key, conversation) {
+        var slot = slots[key];
+        if (!slot) {
+            slot = slots[key] = {
+                key: key, conversationId: conversation ? conversation.conversationId : null, title: null,
+                container: document.createElement('div'), term: null, fitAddon: null, ws: null, startButton: null,
+                evicted: false, lastCols: 0, lastRows: 0, lastOutput: 0, shownAt: 0, status: STATUS_DISCONNECTED,
+            };
+            slot.container.style.cssText = 'height:100%;display:none;';
+            termContainer.appendChild(slot.container);
         }
+        if (conversation && conversation.title && conversation.title !== slot.title) {
+            slot.title = conversation.title;
+            if (slot.startButton) renderPlaceholder(slot);
+        }
+        return slot;
+    }
+
+    function slotName(slot) {
+        return slot.title || slot.conversationId || 'this conversation';
+    }
+
+    function showSlot(slot) {
+        if (current !== slot) {
+            if (current) current.container.style.display = 'none';
+            current = slot;
+            slot.container.style.display = 'block';
+            statusDot.style.background = slot.status;
+            if (threaded && !slot.term && !slot.startButton) renderPlaceholder(slot);
+            fitTerminal();
+        }
+        slot.shownAt = Date.now();
+        var title = threaded && slot.conversationId ? label + ' \u00B7 ' + slotName(slot) : label + ' Terminal';
+        if (titleSpan.textContent !== title) titleSpan.textContent = title;
+        return slot;
+    }
+
+    function placeholderText(slot, stored) {
+        if (!slot.conversationId) return 'No Teams conversation is displayed';
+        if (slot.evicted) return 'The ' + label + ' session of ' + slotName(slot) + ' was closed to limit memory use';
+        return stored ? 'The ' + label + ' session of ' + slotName(slot) + ' is not running' : 'No ' + label + ' session for ' + slotName(slot);
+    }
+
+    function renderPlaceholder(slot) {
+        slot.container.textContent = '';
+        var stored = storedSessionId(slot.key);
+        var box = document.createElement('div');
+        box.style.cssText =
+            'height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;' +
+            'background:#1e1e2e;color:#cdd6f4;font-size:13px;font-family:"Cascadia Code","Fira Code",Consolas,monospace;';
+        var text = document.createElement('div');
+        text.textContent = placeholderText(slot, stored);
+        var start = document.createElement('button');
+        start.type = 'button';
+        start.textContent = stored ? 'Resume' : 'Start';
+        start.title = start.textContent + ' the ' + label + ' session of ' + (slot.conversationId ? slotName(slot) : 'this window');
+        start.style.cssText =
+            'background:#2d2b55;border:1px solid #6c5ce7;color:#e2e0f0;cursor:pointer;border-radius:3px;padding:4px 14px;font:inherit;';
+        start.onclick = function(e) {
+            e.stopPropagation();
+            connectShell(slot, false);
+        };
+        box.appendChild(text);
+        box.appendChild(start);
+        slot.container.appendChild(box);
+        slot.startButton = start;
+    }
+
+    function closeSlot(slot) {
+        if (slot.ws) { slot.ws.onopen = slot.ws.onmessage = slot.ws.onclose = slot.ws.onerror = null; slot.ws.close(); }
+        if (slot.term) slot.term.dispose();
+        slot.ws = slot.term = slot.fitAddon = slot.startButton = null;
+        setStatus(slot, STATUS_DISCONNECTED);
+    }
+
+    function liveSession(slot) {
+        return slot.ws && slot.ws.readyState <= 1;
+    }
+
+    function releaseIdleSessions(starting) {
+        var now = Date.now();
+        var live = Object.keys(slots).map(function(key) { return slots[key]; })
+            .filter(function(slot) { return slot !== starting && liveSession(slot); });
+        var idle = live.filter(function(slot) { return slot !== current && now - slot.lastOutput >= IDLE_SESSION_MS; })
+            .sort(function(first, second) { return first.shownAt - second.shownAt; });
+        for (var count = live.length; count >= MAX_LIVE_SESSIONS && idle.length; count--) {
+            var slot = idle.shift();
+            closeSlot(slot);
+            slot.evicted = true;
+            renderPlaceholder(slot);
+        }
+    }
+
+    function followConversation() {
+        var conversation = displayedConversation();
+        if (conversation && conversation.conversationId) showSlot(slotFor(conversation.conversationId, conversation));
+        else if (!current) showSlot(slotFor(GENERAL_SLOT, null));
     }
 
     function scrollChatToBottom() {
@@ -223,16 +385,16 @@ function createTerminal(provider) {
         }, 350);
     }
 
-    var lastCols = 0, lastRows = 0;
     var fitTimer = null;
     function fitTerminal() {
-        if (fitAddon && term && activeProvider === provider) {
+        var slot = current;
+        if (slot && slot.fitAddon && slot.term && activeProvider === provider) {
             try {
-                fitAddon.fit();
-                if (ws && ws.readyState === 1 && (term.cols !== lastCols || term.rows !== lastRows)) {
-                    lastCols = term.cols;
-                    lastRows = term.rows;
-                    ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+                slot.fitAddon.fit();
+                if (slot.ws && slot.ws.readyState === 1 && (slot.term.cols !== slot.lastCols || slot.term.rows !== slot.lastRows)) {
+                    slot.lastCols = slot.term.cols;
+                    slot.lastRows = slot.term.rows;
+                    slot.ws.send(JSON.stringify({ type: 'resize', cols: slot.term.cols, rows: slot.term.rows }));
                 }
             } catch(e) {}
         }
@@ -251,7 +413,7 @@ function createTerminal(provider) {
         toggleBtn.style.display = isOpen ? 'none' : 'flex';
         if (isOpen) {
             scrollChatToBottom();
-            setTimeout(function() { fitTerminal(); if (term && activeProvider === provider) term.focus(); }, 400);
+            setTimeout(function() { fitTerminal(); focusTerminal(); }, 400);
         }
     }
 
@@ -265,8 +427,8 @@ function createTerminal(provider) {
             closeBtn._confirming = false;
             panel.remove();
             toggleBtn.remove();
-            if (ws) ws.close();
-            if (term) term.dispose();
+            if (followTimer) clearInterval(followTimer);
+            Object.keys(slots).forEach(function(key) { closeSlot(slots[key]); });
             return;
         }
         closeBtn._confirming = true;
@@ -323,14 +485,39 @@ function createTerminal(provider) {
     var resizeObserver = new ResizeObserver(function() { scheduleFit(); });
     resizeObserver.observe(termContainer);
 
-    function connectShell(newConversation) {
-        if (ws) { ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null; ws.close(); }
-        lastCols = lastRows = 0;
-        statusDot.style.background = '#f9e2af';
+    function launchCommand(slot, newConversation) {
+        var pathSetup = 'export PATH="$HOME/.local/bin:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node/ 2>/dev/null | tail -1)/bin:$PATH" 2>/dev/null';
+        var launcher = provider === 'claude' ? '/tmp/teams-claude-agent' : '/tmp/teams-codex';
+        var bashrc = '/tmp/teams-' + provider + '-bashrc';
+        var cdCmd, agentCmd;
+        if (threaded) {
+            var stored = newConversation ? null : storedSessionId(slot.key);
+            var sessionId = rememberSession(slot.key, slot.title, stored || crypto.randomUUID());
+            var create = launcher + ' --session-id ' + sessionId;
+            agentCmd = stored ? '(' + launcher + ' --resume ' + sessionId + ' || ' + create + ')' : create;
+            cdCmd = 'cd ' + shellQuote('__USER_HOME__');
+            if (slot.conversationId) cdCmd = 'export ' + CONVERSATION_VARIABLE + '=' + shellQuote(slot.conversationId) + '; ' + cdCmd;
+        } else {
+            var cwdFile = '/tmp/teams-' + provider + '-cwd';
+            cdCmd = newConversation
+                ? 'cd ' + shellQuote('__USER_HOME__')
+                : 'cd "$(cat ' + cwdFile + ' 2>/dev/null)" 2>/dev/null || cd ' + shellQuote('__USER_HOME__');
+            var resumeArgs = provider === 'claude' ? ' --continue' : ' resume --last';
+            agentCmd = newConversation ? launcher : '(' + launcher + resumeArgs + ' || ' + launcher + ')';
+        }
+        return pathSetup + '; ' + cdCmd + ' && ' + agentCmd + '; exec bash --rcfile ' + bashrc;
+    }
 
-        if (term) { term.dispose(); term = null; fitAddon = null; }
+    function connectShell(slot, newConversation) {
+        if (threaded && !liveSession(slot)) releaseIdleSessions(slot);
+        closeSlot(slot);
+        slot.container.textContent = '';
+        slot.evicted = false;
+        slot.lastCols = slot.lastRows = 0;
+        slot.lastOutput = Date.now();
+        setStatus(slot, STATUS_CONNECTING);
 
-        term = new window.Terminal({
+        var term = slot.term = new window.Terminal({
             theme: {
                 background: '#1e1e2e', foreground: '#cdd6f4', cursor: '#f5e0dc',
                 selectionBackground: '#585b7066',
@@ -344,33 +531,25 @@ function createTerminal(provider) {
             linkHandler: {activate: openLink}
         });
 
-        fitAddon = new window.FitAddon.FitAddon();
-        term.loadAddon(fitAddon);
+        slot.fitAddon = new window.FitAddon.FitAddon();
+        term.loadAddon(slot.fitAddon);
         var webLinksAddon = new window.WebLinksAddon.WebLinksAddon(openLink);
         term.loadAddon(webLinksAddon);
-        term.open(termContainer);
+        term.open(slot.container);
         fitTerminal();
 
-        try { ws = new WebSocket(TERMINAL_HOST); }
+        var ws;
+        try { ws = slot.ws = new WebSocket(TERMINAL_HOST); }
         catch(e) {
-            statusDot.style.background = '#ff6b6b';
+            setStatus(slot, STATUS_DISCONNECTED);
             term.write('\x1b[31mConnection failed: ' + e.message + '\x1b[0m\r\n');
             return;
         }
 
         ws.onopen = function() {
-            statusDot.style.background = '#a6e3a1';
+            setStatus(slot, STATUS_CONNECTED);
             fitTerminal();
-            if (isOpen) scrollChatToBottom();
-            var pathSetup = 'export PATH="$HOME/.local/bin:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node/ 2>/dev/null | tail -1)/bin:$PATH" 2>/dev/null';
-            var cwdFile = '/tmp/teams-' + provider + '-cwd';
-            var cdCmd = newConversation
-                ? 'cd ' + shellQuote('__USER_HOME__')
-                : 'cd "$(cat ' + cwdFile + ' 2>/dev/null)" 2>/dev/null || cd ' + shellQuote('__USER_HOME__');
-            var launcher = provider === 'claude' ? '/tmp/teams-claude-agent' : '/tmp/teams-codex';
-            var resumeArgs = provider === 'claude' ? ' --continue' : ' resume --last';
-            var agentCmd = newConversation ? launcher : '(' + launcher + resumeArgs + ' || ' + launcher + ')';
-            var bashrc = '/tmp/teams-' + provider + '-bashrc';
+            if (isOpen && slot === current) scrollChatToBottom();
             ws.send(JSON.stringify({
                 type: 'init',
                 projectPath: '__USER_HOME__',
@@ -378,7 +557,7 @@ function createTerminal(provider) {
                 hasSession: false,
                 provider: 'plain-shell',
                 cols: term.cols, rows: term.rows,
-                initialCommand: pathSetup + '; ' + cdCmd + ' && ' + agentCmd + '; exec bash --rcfile ' + bashrc,
+                initialCommand: launchCommand(slot, newConversation),
                 isPlainShell: true, skipPermissions: false
             }));
         };
@@ -386,15 +565,18 @@ function createTerminal(provider) {
         ws.onmessage = function(event) {
             try {
                 var msg = JSON.parse(event.data);
-                if (msg.type === 'output' && msg.data) term.write(msg.data);
+                if (msg.type === 'output' && msg.data) {
+                    term.write(msg.data);
+                    slot.lastOutput = Date.now();
+                }
             } catch(e) {}
         };
 
         ws.onclose = function() {
-            statusDot.style.background = '#ff6b6b';
-            if (term) term.write('\r\n\x1b[31m[Disconnected]\x1b[0m\r\n');
+            setStatus(slot, STATUS_DISCONNECTED);
+            term.write('\r\n\x1b[31m[Disconnected]\x1b[0m\r\n');
         };
-        ws.onerror = function() { statusDot.style.background = '#ff6b6b'; };
+        ws.onerror = function() { setStatus(slot, STATUS_DISCONNECTED); };
 
         // Intercept Ctrl+V to check clipboard for images
         term.attachCustomKeyEventHandler(function(e) {
@@ -414,27 +596,26 @@ function createTerminal(provider) {
             if (e.key === 'Tab') {
                 e.preventDefault();
                 e.stopPropagation();
-                if (e.type === 'keydown' && ws && ws.readyState === 1) {
-                    ws.send(JSON.stringify({ type: 'input', data: '\t' }));
-                }
+                if (e.type === 'keydown') sendInput(slot, '\t');
                 // Force focus back to terminal after a tick (Teams steals it)
-                setTimeout(function() { if (term && activeProvider === provider) term.focus(); }, 0);
-                setTimeout(function() { if (term && activeProvider === provider) term.focus(); }, 50);
+                setTimeout(focusTerminal, 0);
+                setTimeout(focusTerminal, 50);
                 return false;
             }
             return true;
         });
 
         term.onData(function(data) {
-            if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'input', data: data }));
+            sendInput(slot, data);
         });
     }
 
-    reconnectBtn.onclick = function(e) { e.stopPropagation(); connectShell(); };
-    newConvBtn.onclick = function(e) { e.stopPropagation(); connectShell(true); };
+    reconnectBtn.onclick = function(e) { e.stopPropagation(); if (current) connectShell(current, false); };
+    newConvBtn.onclick = function(e) { e.stopPropagation(); if (current) connectShell(current, true); };
 
     // Image paste: decode and write to disk via temp shell, then send path to Codex
     function saveImageAndSendPath(blob) {
+        var target = current;
         var reader = new FileReader();
         reader.onload = function() {
             var base64 = reader.result.split(',')[1];
@@ -449,9 +630,7 @@ function createTerminal(provider) {
                         tempWs.send(JSON.stringify({ type: 'input', data: 'exit\n' }));
                         setTimeout(function() { tempWs.close(); }, 200);
                         // Insert image path at Codex's prompt
-                        if (ws && ws.readyState === 1) {
-                            ws.send(JSON.stringify({ type: 'input', data: filename + ' ' }));
-                        }
+                        sendInput(target, filename + ' ');
                     }
                 } catch(ex) {}
             };
@@ -479,9 +658,7 @@ function createTerminal(provider) {
                     setTimeout(function() {
                         if (!done) {
                             tempWs.close();
-                            if (ws && ws.readyState === 1) {
-                                ws.send(JSON.stringify({ type: 'input', data: filename + ' ' }));
-                            }
+                            sendInput(target, filename + ' ');
                         }
                     }, 10000);
                 }, 1500);
@@ -492,8 +669,9 @@ function createTerminal(provider) {
 
     // Image paste: use clipboard API on Ctrl+V when terminal is focused
     function checkClipboardForImage() {
+        var target = current;
         if (!navigator.clipboard || !navigator.clipboard.read) {
-            if (term) term.write('\r\n\x1b[31m[Clipboard API not available]\x1b[0m\r\n');
+            if (target && target.term) target.term.write('\r\n\x1b[31m[Clipboard API not available]\x1b[0m\r\n');
             return;
         }
         navigator.clipboard.read().then(function(clipboardItems) {
@@ -509,26 +687,29 @@ function createTerminal(provider) {
                 }
             }
             // No image found, let normal paste through
-            if (ws && ws.readyState === 1) {
-                navigator.clipboard.readText().then(function(text) {
-                    if (text) ws.send(JSON.stringify({ type: 'input', data: text }));
-                });
-            }
+            navigator.clipboard.readText().then(function(text) {
+                if (text) sendInput(target, text);
+            });
         }).catch(function(err) {
             // Fallback to text paste
-            if (ws && ws.readyState === 1) {
-                navigator.clipboard.readText().then(function(text) {
-                    if (text) ws.send(JSON.stringify({ type: 'input', data: text }));
-                }).catch(function() {});
-            }
+            navigator.clipboard.readText().then(function(text) {
+                if (text) sendInput(target, text);
+            }).catch(function() {});
         });
     }
 
     registerPanel(provider, panel, toggleBtn, function() {
         if (!isOpen) togglePanel();
-        else { fitTerminal(); if (term && activeProvider === provider) term.focus(); }
-    });
-    connectShell(true);
+        else { fitTerminal(); focusTerminal(); }
+    }, threaded ? followConversation : null);
+    if (threaded) {
+        followConversation();
+        followTimer = setInterval(function() {
+            if (activeProvider === provider && panel.isConnected) followConversation();
+        }, CONVERSATION_POLL_MS);
+    } else {
+        connectShell(showSlot(slotFor(GENERAL_SLOT, null)), true);
+    }
 }
     window.__teamsAssistantTerminals = {activate: activate};
     var existing = document.getElementById('codex-terminal-panel');
