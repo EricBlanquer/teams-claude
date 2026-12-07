@@ -31,7 +31,7 @@ while [ -d "/proc/$codex_pid" ]; do
     thread=$(latest_user_thread)
     if [[ $thread =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] && [ "$thread" != "$(cat "$thread_file" 2>/dev/null)" ]; then
         mkdir -p "$(dirname "$thread_file")"
-        printf '%s\n' "$thread" > "$thread_file"
+        printf '%s\n' "$thread" > "$thread_file.part" && mv -f "$thread_file.part" "$thread_file"
     fi
     sleep "$interval"
 done

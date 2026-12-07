@@ -4,8 +4,7 @@
     var STORAGE_KEY = 'teams-terminal-provider';
     var THREAD_SESSIONS_ENABLED = '__THREAD_SESSIONS__' !== '0';
     var THREAD_SESSIONS_SUFFIX = '-thread-sessions';
-    var CODEX_THREADS_DIR = '__USER_HOME__/.cache/teams-claude/codex-threads/';
-    var CODEX_THREAD_VARIABLE = 'TEAMS_CODEX_THREAD_FILE';
+    var THREAD_SESSION_LAUNCHER = '__TEAMS_DIR__/thread_session.py';
     var DISPLAYED_CONVERSATION = '__teamsAssistantDisplayedConversation';
     var CONVERSATION_VARIABLE = 'TEAMS_CONVERSATION_ID';
     var GENERAL_SLOT = 'general';
@@ -13,7 +12,6 @@
     var MAX_LIVE_SESSIONS = 8;
     var IDLE_SESSION_MS = 120000;
     var MAX_STORED_THREADS = 200;
-    var SESSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     var STATUS_CONNECTING = '#f9e2af';
     var STATUS_CONNECTED = '#a6e3a1';
     var STATUS_DISCONNECTED = '#ff6b6b';
@@ -43,18 +41,17 @@
         }
     }
 
-    function storedSessionId(storageKey, key) {
+    function startedHere(storageKey, key) {
         var entry = storedThreadSessions(storageKey)[key];
-        return entry && SESSION_ID_PATTERN.test(entry.sessionId) ? entry.sessionId : null;
+        return Boolean(entry && typeof entry === 'object');
     }
 
-    function rememberSession(storageKey, key, sessionId) {
+    function rememberStart(storageKey, key) {
         var sessions = storedThreadSessions(storageKey);
-        sessions[key] = {sessionId: sessionId, usedAt: Date.now()};
+        sessions[key] = {usedAt: Date.now()};
         var keys = Object.keys(sessions).sort(function(first, second) { return (sessions[second].usedAt || 0) - (sessions[first].usedAt || 0); });
         keys.slice(MAX_STORED_THREADS).forEach(function(old) { delete sessions[old]; });
         localStorage.setItem(storageKey, JSON.stringify(sessions));
-        return sessionId;
     }
 
     function displayedConversation() {
@@ -307,12 +304,12 @@ function createTerminal(provider) {
     function placeholderText(slot, stored) {
         if (!slot.conversationId) return 'No Teams conversation is displayed';
         if (slot.evicted) return 'The ' + label + ' session of this thread was closed to limit memory use';
-        return stored ? 'The ' + label + ' session of this thread is not running' : 'No ' + label + ' session for this thread';
+        return stored ? 'The ' + label + ' session of this thread is not running' : 'No ' + label + ' session for this thread on this machine';
     }
 
     function renderPlaceholder(slot) {
         slot.container.textContent = '';
-        var stored = storedSessionId(storageKey, slot.key);
+        var stored = startedHere(storageKey, slot.key);
         var box = document.createElement('div');
         box.style.cssText =
             'height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;' +
@@ -484,21 +481,14 @@ function createTerminal(provider) {
         var bashrc = '/tmp/teams-' + provider + '-bashrc';
         var cdCmd, agentCmd;
         if (threaded) {
-            var stored = newConversation ? null : storedSessionId(storageKey, slot.key);
-            var sessionId = rememberSession(storageKey, slot.key, stored || crypto.randomUUID());
+            rememberStart(storageKey, slot.key);
             cdCmd = 'cd ' + shellQuote('__USER_HOME__');
-            if (provider === 'claude') {
-                var create = launcher + ' --session-id ' + sessionId;
-                agentCmd = stored ? '(' + launcher + ' --resume ' + sessionId + ' || ' + create + ')' : create;
-            } else {
-                var threadFile = CODEX_THREADS_DIR + sessionId;
-                cdCmd = 'export ' + CODEX_THREAD_VARIABLE + '=' + shellQuote(threadFile) + '; ' + cdCmd;
-                agentCmd = stored
-                    ? '(thread=$(cat ' + shellQuote(threadFile) + ' 2>/dev/null); if [ -n "$thread" ]; then ' + launcher +
-                        ' resume "$thread"; else ' + launcher + '; fi)'
-                    : launcher;
+            agentCmd = 'python3 ' + shellQuote(THREAD_SESSION_LAUNCHER) + ' ' + provider;
+            if (slot.conversationId) {
+                cdCmd = 'export ' + CONVERSATION_VARIABLE + '=' + shellQuote(slot.conversationId) + '; ' + cdCmd;
+                agentCmd += ' --conversation ' + shellQuote(slot.conversationId);
             }
-            if (slot.conversationId) cdCmd = 'export ' + CONVERSATION_VARIABLE + '=' + shellQuote(slot.conversationId) + '; ' + cdCmd;
+            if (newConversation) agentCmd += ' --new';
         } else {
             var cwdFile = '/tmp/teams-' + provider + '-cwd';
             cdCmd = newConversation
