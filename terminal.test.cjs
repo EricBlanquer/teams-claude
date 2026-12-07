@@ -296,15 +296,28 @@ test('a conversation started here is resumed, replaced by a new session, then re
     assert.ok(env.init(env.sockets[2]).initialCommand.endsWith(threadLaunch('claude', CHAT_A.conversationId)));
 });
 
-test('a session id stored by an earlier version offers Resume but never reaches the command', () => {
+test('a Claude session id kept by an earlier version is handed over once, and only when it is a UUID', () => {
+    const earlier = '11111111-2222-4333-8444-555555555555';
     const env = environment('claude', false, {
         threadSessions: true, displayed: CHAT_A,
-        storedSessions: {claude: {[CHAT_A.conversationId]: {sessionId: '$(touch /tmp/pwned)'}}},
+        storedSessions: {claude: {
+            [CHAT_A.conversationId]: {sessionId: earlier}, [CHAT_B.conversationId]: {sessionId: '$(touch /tmp/pwned)'},
+        }},
     });
     env.button('Resume').click();
     env.sockets[0].open();
-    assert.doesNotMatch(env.init(env.sockets[0]).initialCommand, /pwned/);
+    const handedOver = threadLaunch('claude', CHAT_A.conversationId)
+        .replace("/thread_session.py' claude", `/thread_session.py' claude --earlier-session ${earlier}`);
+    assert.ok(env.init(env.sockets[0]).initialCommand.endsWith(handedOver));
     assert.deepEqual(env.sessions()[CHAT_A.conversationId], {usedAt: START_TIME});
+    env.elements.find(node => node.title === 'Reconnect').click();
+    env.sockets[1].open();
+    assert.doesNotMatch(env.init(env.sockets[1]).initialCommand, /--earlier-session/);
+    env.page.displayed = CHAT_B;
+    env.tick();
+    env.button('Resume').click();
+    env.sockets[2].open();
+    assert.doesNotMatch(env.init(env.sockets[2]).initialCommand, /pwned|--earlier-session/);
 });
 
 test('without a displayed conversation Claude offers a session that is not bound to a conversation', () => {

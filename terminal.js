@@ -12,6 +12,7 @@
     var MAX_LIVE_SESSIONS = 8;
     var IDLE_SESSION_MS = 120000;
     var MAX_STORED_THREADS = 200;
+    var EARLIER_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     var STATUS_CONNECTING = '#f9e2af';
     var STATUS_CONNECTED = '#a6e3a1';
     var STATUS_DISCONNECTED = '#ff6b6b';
@@ -44,6 +45,11 @@
     function startedHere(storageKey, key) {
         var entry = storedThreadSessions(storageKey)[key];
         return Boolean(entry && typeof entry === 'object');
+    }
+
+    function earlierSessionId(storageKey, key) {
+        var entry = storedThreadSessions(storageKey)[key];
+        return entry && EARLIER_SESSION_ID.test(entry.sessionId) ? entry.sessionId : null;
     }
 
     function rememberStart(storageKey, key) {
@@ -481,9 +487,11 @@ function createTerminal(provider) {
         var bashrc = '/tmp/teams-' + provider + '-bashrc';
         var cdCmd, agentCmd;
         if (threaded) {
+            var earlier = provider === 'claude' ? earlierSessionId(storageKey, slot.key) : null;
             rememberStart(storageKey, slot.key);
             cdCmd = 'cd ' + shellQuote('__USER_HOME__');
             agentCmd = 'python3 ' + shellQuote(THREAD_SESSION_LAUNCHER) + ' ' + provider;
+            if (earlier) agentCmd += ' --earlier-session ' + earlier;
             if (slot.conversationId) {
                 cdCmd = 'export ' + CONVERSATION_VARIABLE + '=' + shellQuote(slot.conversationId) + '; ' + cdCmd;
                 agentCmd += ' --conversation ' + shellQuote(slot.conversationId);

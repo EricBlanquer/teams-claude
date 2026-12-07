@@ -193,12 +193,14 @@ def fork_remote(provider, session_id, thread_file):
     return launch(provider, ["--resume", session_id, "--fork-session", "--session-id", fork_id], thread_file)
 
 
-def open_session(provider, conversation, new, home=None, local_host=None):
+def open_session(provider, conversation, new, home=None, local_host=None, earlier=None):
     home = home or Path.home()
     local_host = local_host or machine_name()
     label = PROVIDERS[provider][0]
     key = conversation or GENERAL_KEY
     thread_file = session_path(home, provider, key)
+    if valid_session(earlier) and read_session(thread_file) is None:
+        write_session(thread_file, valid_session(earlier))
     if new:
         return new_session(provider, thread_file)
     local = read_session(thread_file)
@@ -225,8 +227,9 @@ def main(argv=None):
     parser.add_argument("provider", choices=sorted(PROVIDERS))
     parser.add_argument("--conversation", help="Teams conversation thread id; omitted for the session bound to none")
     parser.add_argument("--new", action="store_true", help="start a new session for the conversation")
+    parser.add_argument("--earlier-session", help="Claude session id that an earlier version kept in Teams for it")
     arguments = parser.parse_args(argv)
-    open_session(arguments.provider, arguments.conversation, arguments.new)
+    open_session(arguments.provider, arguments.conversation, arguments.new, earlier=arguments.earlier_session)
 
 
 if __name__ == "__main__":

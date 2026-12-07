@@ -85,7 +85,7 @@ class ThreadSessionTest(unittest.TestCase):
     def calls(self, log):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def run_launcher(self, provider, conversation=CONVERSATION, new=False, **environment):
+    def run_launcher(self, provider, conversation=CONVERSATION, new=False, earlier=None, **environment):
         launched = {}
 
         def execve(path, arguments, variables):
@@ -96,7 +96,7 @@ class ThreadSessionTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {**self.environment, **environment}), \
                 mock.patch.object(thread_session.os, "execve", execve), contextlib.redirect_stderr(errors), \
                 self.assertRaises(Launched):
-            thread_session.open_session(provider, conversation, new, self.home, "iop")
+            thread_session.open_session(provider, conversation, new, self.home, "iop", earlier)
         self.assertEqual(launched["path"], thread_session.PROVIDERS[provider][1])
         launched["notes"] = errors.getvalue()
         return launched
@@ -194,6 +194,13 @@ class ThreadSessionTest(unittest.TestCase):
         general_file = thread_session.session_path(self.home, "claude", thread_session.GENERAL_KEY)
         self.assertEqual(general["arguments"], ["--session-id", thread_session.read_session(general_file)])
         self.assertEqual(self.calls(self.ssh_log), [])
+
+    def test_a_session_kept_in_teams_by_an_earlier_version_becomes_the_record_unless_one_exists(self):
+        self.claude_file(LOCAL_ID)
+        self.assertEqual(self.run_launcher("claude", earlier=LOCAL_ID)["arguments"], ["--resume", LOCAL_ID])
+        self.assertEqual(self.stored("claude"), LOCAL_ID)
+        self.assertEqual(self.run_launcher("claude", earlier=REMOTE_ID)["arguments"], ["--resume", LOCAL_ID])
+        self.assertEqual(self.run_launcher("claude", earlier="$(touch /tmp/pwned)")["arguments"], ["--resume", LOCAL_ID])
 
     def test_a_record_that_is_not_a_session_id_is_ignored(self):
         path = thread_session.session_path(self.home, "claude", CONVERSATION)
