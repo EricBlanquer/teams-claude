@@ -109,11 +109,12 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
     const button = text => elements.find(node => node.tag === 'button' && node.textContent === text && node.isConnected);
     const title = () => document.getElementById('claude-terminal-panel').children[1].children[0].children[0].textContent;
     const visibleSlots = () => document.getElementById('claude-term-container').children.filter(child => child.style.display === 'block');
+    const placeholder = () => visibleSlots()[0].children[0].children[0].textContent;
     const init = socket => socket.sent.find(message => message.type === 'init');
     const sessions = () => JSON.parse(storage.get(THREAD_SESSIONS_KEY) || '{}');
     return {
         context, elements, sockets, terminals, openedLinks, storage, listeners, document, intervals, clock, page,
-        tick, button, title, visibleSlots, init, sessions,
+        tick, button, title, visibleSlots, placeholder, init, sessions,
     };
 }
 
@@ -237,9 +238,9 @@ test('Codex Answer and Alt+Up keep sending the expected escape sequence', () => 
 test('Claude keeps one live session per Teams conversation and returns to it unchanged', () => {
     const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
     assert.equal(env.sockets.length, 0);
-    assert.equal(env.title(), 'Claude \u00B7 Alice');
+    assert.equal(env.title(), 'Claude Terminal');
     assert.equal(env.visibleSlots().length, 1);
-    assert.equal(env.visibleSlots()[0].children[0].children[0].textContent, 'No Claude session for Alice');
+    assert.equal(env.placeholder(), 'No Claude session for this thread');
     env.button('Start').click();
     env.sockets[0].open();
     assert.equal(env.init(env.sockets[0]).initialCommand.split('; ').slice(1).join('; '),
@@ -248,10 +249,10 @@ test('Claude keeps one live session per Teams conversation and returns to it unc
     env.terminals[0].input('unfinished for Alice');
     env.page.displayed = CHAT_B;
     env.tick();
-    assert.equal(env.title(), 'Claude \u00B7 Projet');
     assert.equal(env.sockets.length, 1);
     assert.equal(env.terminals[0].container.style.display, 'none');
-    assert.equal(env.visibleSlots()[0].children[0].children[0].textContent, 'No Claude session for Projet');
+    assert.equal(env.visibleSlots().length, 1);
+    assert.equal(env.placeholder(), 'No Claude session for this thread');
     env.button('Start').click();
     env.sockets[1].open();
     assert.match(env.init(env.sockets[1]).initialCommand, /export TEAMS_CONVERSATION_ID='19:o'\\''brien@thread\.v2'; /);
@@ -261,14 +262,14 @@ test('Claude keeps one live session per Teams conversation and returns to it unc
     assert.equal(env.terminals[1].output, '');
     env.page.displayed = CHAT_A;
     env.tick();
-    assert.equal(env.title(), 'Claude \u00B7 Alice');
     assert.deepEqual(env.visibleSlots(), [env.terminals[0].container]);
     env.terminals[0].input(' then sent');
     assert.deepEqual(env.sockets[0].sent.filter(message => message.type === 'input').map(message => message.data),
         ['unfinished for Alice', ' then sent']);
     env.page.displayed = null;
     env.tick();
-    assert.equal(env.title(), 'Claude \u00B7 Alice');
+    assert.deepEqual(env.visibleSlots(), [env.terminals[0].container]);
+    assert.equal(env.title(), 'Claude Terminal');
     assert.equal(env.sockets.length, 2);
     assert.ok(env.sockets.every(socket => !socket.closed));
     assert.ok(env.terminals.every(terminal => !terminal.disposed));
@@ -280,9 +281,9 @@ test('a stored conversation session is resumed, replaced by a new one, then resu
     const stored = '11111111-2222-4333-8444-555555555555';
     const env = environment('claude', false, {
         threadSessions: true, displayed: CHAT_A,
-        storedSessions: {[CHAT_A.conversationId]: {sessionId: stored, title: 'Alice', usedAt: 1}},
+        storedSessions: {[CHAT_A.conversationId]: {sessionId: stored, usedAt: 1}},
     });
-    assert.equal(env.visibleSlots()[0].children[0].children[0].textContent, 'The Claude session of Alice is not running');
+    assert.equal(env.placeholder(), 'The Claude session of this thread is not running');
     env.button('Resume').click();
     env.sockets[0].open();
     assert.match(env.init(env.sockets[0]).initialCommand,
@@ -312,14 +313,15 @@ test('a stored session id that is not a UUID is never put in the command', () =>
 test('without a displayed conversation Claude offers a session that is not bound to a conversation', () => {
     const env = environment('claude', false, {threadSessions: true});
     assert.equal(env.title(), 'Claude Terminal');
-    assert.equal(env.visibleSlots()[0].children[0].children[0].textContent, 'No Teams conversation is displayed');
+    assert.equal(env.placeholder(), 'No Teams conversation is displayed');
     env.button('Start').click();
     env.sockets[0].open();
     assert.doesNotMatch(env.init(env.sockets[0]).initialCommand, /TEAMS_CONVERSATION_ID/);
     assert.equal(env.sessions().general.sessionId, sessionUuid(1));
     env.page.displayed = CHAT_A;
     env.tick();
-    assert.equal(env.title(), 'Claude \u00B7 Alice');
+    assert.equal(env.terminals[0].container.style.display, 'none');
+    assert.equal(env.placeholder(), 'No Claude session for this thread');
     assert.ok(!env.sockets[0].closed);
 });
 
@@ -346,7 +348,7 @@ test('beyond the live session limit the least recently shown idle session is clo
     assert.equal(env.sockets.filter(socket => socket.closed).length, 1);
     env.page.displayed = conversations[1];
     env.tick();
-    assert.equal(env.visibleSlots()[0].children[0].children[0].textContent, 'The Claude session of Chat 1 was closed to limit memory use');
+    assert.equal(env.placeholder(), 'The Claude session of this thread was closed to limit memory use');
     env.button('Resume').click();
     env.sockets.at(-1).open();
     assert.match(env.init(env.sockets.at(-1)).initialCommand, new RegExp(`--resume ${sessionUuid(2)} `));
@@ -359,13 +361,14 @@ test('Claude follows conversations only while it is the displayed assistant, and
     assert.doesNotMatch(env.init(env.sockets[0]).initialCommand, /TEAMS_CONVERSATION_ID|--session-id/);
     assert.match(env.init(env.sockets[0]).initialCommand, /&& \/tmp\/teams-codex; exec bash/);
     env.context.__teamsAssistantTerminals.activate('claude', false);
-    assert.equal(env.title(), 'Claude \u00B7 Alice');
+    const aliceSlot = env.visibleSlots()[0];
     env.context.__teamsAssistantTerminals.activate('codex', false);
     env.page.displayed = CHAT_B;
     env.tick();
-    assert.equal(env.title(), 'Claude \u00B7 Alice');
+    assert.deepEqual(env.visibleSlots(), [aliceSlot]);
     env.context.__teamsAssistantTerminals.activate('claude', false);
-    assert.equal(env.title(), 'Claude \u00B7 Projet');
+    assert.equal(env.visibleSlots().length, 1);
+    assert.notEqual(env.visibleSlots()[0], aliceSlot);
     assert.equal(env.sockets.length, 1);
 });
 

@@ -46,9 +46,9 @@
         return entry && SESSION_ID_PATTERN.test(entry.sessionId) ? entry.sessionId : null;
     }
 
-    function rememberSession(key, title, sessionId) {
+    function rememberSession(key, sessionId) {
         var sessions = storedThreadSessions();
-        sessions[key] = {sessionId: sessionId, title: title, usedAt: Date.now()};
+        sessions[key] = {sessionId: sessionId, usedAt: Date.now()};
         var keys = Object.keys(sessions).sort(function(first, second) { return (sessions[second].usedAt || 0) - (sessions[first].usedAt || 0); });
         keys.slice(MAX_STORED_THREADS).forEach(function(old) { delete sessions[old]; });
         localStorage.setItem(THREAD_SESSIONS_KEY, JSON.stringify(sessions));
@@ -171,13 +171,13 @@ function createTerminal(provider) {
 
     var titleSpan = document.createElement('span');
     titleSpan.textContent = label + ' Terminal';
-    titleSpan.style.cssText = 'font-weight:bold;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    titleSpan.style.fontWeight = 'bold';
 
     var statusDot = document.createElement('span');
     statusDot.style.cssText = 'width:8px;height:8px;border-radius:50%;background:' + STATUS_DISCONNECTED + ';margin-left:8px;display:inline-block;';
 
     var titleLeft = document.createElement('div');
-    titleLeft.style.cssText = 'display:flex;align-items:center;min-width:0;';
+    titleLeft.style.cssText = 'display:flex;align-items:center;';
     titleLeft.appendChild(titleSpan);
     titleLeft.appendChild(statusDot);
 
@@ -278,22 +278,14 @@ function createTerminal(provider) {
         var slot = slots[key];
         if (!slot) {
             slot = slots[key] = {
-                key: key, conversationId: conversation ? conversation.conversationId : null, title: null,
+                key: key, conversationId: conversation ? conversation.conversationId : null,
                 container: document.createElement('div'), term: null, fitAddon: null, ws: null, startButton: null,
                 evicted: false, lastCols: 0, lastRows: 0, lastOutput: 0, shownAt: 0, status: STATUS_DISCONNECTED,
             };
             slot.container.style.cssText = 'height:100%;display:none;';
             termContainer.appendChild(slot.container);
         }
-        if (conversation && conversation.title && conversation.title !== slot.title) {
-            slot.title = conversation.title;
-            if (slot.startButton) renderPlaceholder(slot);
-        }
         return slot;
-    }
-
-    function slotName(slot) {
-        return slot.title || slot.conversationId || 'this conversation';
     }
 
     function showSlot(slot) {
@@ -306,15 +298,13 @@ function createTerminal(provider) {
             fitTerminal();
         }
         slot.shownAt = Date.now();
-        var title = threaded && slot.conversationId ? label + ' \u00B7 ' + slotName(slot) : label + ' Terminal';
-        if (titleSpan.textContent !== title) titleSpan.textContent = title;
         return slot;
     }
 
     function placeholderText(slot, stored) {
         if (!slot.conversationId) return 'No Teams conversation is displayed';
-        if (slot.evicted) return 'The ' + label + ' session of ' + slotName(slot) + ' was closed to limit memory use';
-        return stored ? 'The ' + label + ' session of ' + slotName(slot) + ' is not running' : 'No ' + label + ' session for ' + slotName(slot);
+        if (slot.evicted) return 'The ' + label + ' session of this thread was closed to limit memory use';
+        return stored ? 'The ' + label + ' session of this thread is not running' : 'No ' + label + ' session for this thread';
     }
 
     function renderPlaceholder(slot) {
@@ -329,7 +319,7 @@ function createTerminal(provider) {
         var start = document.createElement('button');
         start.type = 'button';
         start.textContent = stored ? 'Resume' : 'Start';
-        start.title = start.textContent + ' the ' + label + ' session of ' + (slot.conversationId ? slotName(slot) : 'this window');
+        start.title = start.textContent + ' the ' + label + ' session of ' + (slot.conversationId ? 'this thread' : 'this window');
         start.style.cssText =
             'background:#2d2b55;border:1px solid #6c5ce7;color:#e2e0f0;cursor:pointer;border-radius:3px;padding:4px 14px;font:inherit;';
         start.onclick = function(e) {
@@ -492,7 +482,7 @@ function createTerminal(provider) {
         var cdCmd, agentCmd;
         if (threaded) {
             var stored = newConversation ? null : storedSessionId(slot.key);
-            var sessionId = rememberSession(slot.key, slot.title, stored || crypto.randomUUID());
+            var sessionId = rememberSession(slot.key, stored || crypto.randomUUID());
             var create = launcher + ' --session-id ' + sessionId;
             agentCmd = stored ? '(' + launcher + ' --resume ' + sessionId + ' || ' + create + ')' : create;
             cdCmd = 'cd ' + shellQuote('__USER_HOME__');
