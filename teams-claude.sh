@@ -9,7 +9,7 @@
 # Usage:
 #   ./teams-claude.sh                              # Normal mode
 #   TEAMS_TERMINAL_PORT=4000 ./teams-claude.sh     # Custom port
-#   TEAMS_CLAUDE_THREAD_SESSIONS=0 ./teams-claude.sh  # One Claude session for all conversations
+#   TEAMS_CLAUDE_THREAD_SESSIONS=0 ./teams-claude.sh  # One session per assistant for all conversations
 #
 # Keyboard shortcuts (in Teams):
 #   Ctrl+`  — Toggle terminal panel
@@ -113,6 +113,9 @@ cat > /tmp/teams-codex << CODEXEOF
     readlink /proc/\$\$/cwd > /tmp/teams-codex-cwd
     sleep 2
 done) &
+if [ -n "\$TEAMS_CODEX_THREAD_FILE" ]; then
+    "$SCRIPT_DIR/record_codex_thread.sh" \$\$ "\$TEAMS_CODEX_THREAD_FILE" &
+fi
 exec codex \
     -c 'mcp_servers.chrome-devtools.command="npx"' \
     -c 'mcp_servers.chrome-devtools.args=["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:$DEBUG_PORT"]' \

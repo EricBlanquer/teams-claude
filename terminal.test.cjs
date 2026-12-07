@@ -5,7 +5,6 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(`${__dirname}/terminal.js`, 'utf8');
 
-const THREAD_SESSIONS_KEY = 'teams-claude-thread-sessions';
 const CHAT_A = {kind: 'chat', conversationId: '19:alice@unq.gbl.spaces', threadType: 'OneOnOneChat', title: 'Alice'};
 const CHAT_B = {kind: 'chat', conversationId: "19:o'brien@thread.v2", threadType: 'GroupChat', title: 'Projet'};
 const START_TIME = 1_800_000_000_000;
@@ -25,7 +24,7 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
     const page = {displayed};
     let uuids = 0;
     const storage = new Map([['teams-terminal-provider', savedProvider]]);
-    if (storedSessions) storage.set(THREAD_SESSIONS_KEY, JSON.stringify(storedSessions));
+    Object.entries(storedSessions || {}).forEach(([provider, sessions]) => storage.set(`teams-${provider}-thread-sessions`, JSON.stringify(sessions)));
     function detach(node) {
         node.isConnected = false;
         node.children.forEach(detach);
@@ -108,10 +107,11 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
     const tick = () => intervals.filter(interval => !interval.cleared).forEach(interval => interval.handler());
     const button = text => elements.find(node => node.tag === 'button' && node.textContent === text && node.isConnected);
     const title = () => document.getElementById('claude-terminal-panel').children[1].children[0].children[0].textContent;
-    const visibleSlots = () => document.getElementById('claude-term-container').children.filter(child => child.style.display === 'block');
-    const placeholder = () => visibleSlots()[0].children[0].children[0].textContent;
+    const visibleSlots = (provider = 'claude') => document.getElementById(`${provider}-term-container`).children
+        .filter(child => child.style.display === 'block');
+    const placeholder = (provider = 'claude') => visibleSlots(provider)[0].children[0].children[0].textContent;
     const init = socket => socket.sent.find(message => message.type === 'init');
-    const sessions = () => JSON.parse(storage.get(THREAD_SESSIONS_KEY) || '{}');
+    const sessions = (provider = 'claude') => JSON.parse(storage.get(`teams-${provider}-thread-sessions`) || '{}');
     return {
         context, elements, sockets, terminals, openedLinks, storage, listeners, document, intervals, clock, page,
         tick, button, title, visibleSlots, placeholder, init, sessions,
@@ -281,7 +281,7 @@ test('a stored conversation session is resumed, replaced by a new one, then resu
     const stored = '11111111-2222-4333-8444-555555555555';
     const env = environment('claude', false, {
         threadSessions: true, displayed: CHAT_A,
-        storedSessions: {[CHAT_A.conversationId]: {sessionId: stored, usedAt: 1}},
+        storedSessions: {claude: {[CHAT_A.conversationId]: {sessionId: stored, usedAt: 1}}},
     });
     assert.equal(env.placeholder(), 'The Claude session of this thread is not running');
     env.button('Resume').click();
@@ -302,7 +302,7 @@ test('a stored conversation session is resumed, replaced by a new one, then resu
 test('a stored session id that is not a UUID is never put in the command', () => {
     const env = environment('claude', false, {
         threadSessions: true, displayed: CHAT_A,
-        storedSessions: {[CHAT_A.conversationId]: {sessionId: '$(touch /tmp/pwned)'}},
+        storedSessions: {claude: {[CHAT_A.conversationId]: {sessionId: '$(touch /tmp/pwned)'}}},
     });
     env.button('Start').click();
     env.sockets[0].open();
@@ -354,22 +354,45 @@ test('beyond the live session limit the least recently shown idle session is clo
     assert.match(env.init(env.sockets.at(-1)).initialCommand, new RegExp(`--resume ${sessionUuid(2)} `));
 });
 
-test('Claude follows conversations only while it is the displayed assistant, and Codex keeps one session', () => {
+test('each assistant follows conversations only while it is displayed', () => {
     const env = environment('codex', false, {threadSessions: true, displayed: CHAT_A});
-    assert.equal(env.sockets.length, 1);
-    env.sockets[0].open();
-    assert.doesNotMatch(env.init(env.sockets[0]).initialCommand, /TEAMS_CONVERSATION_ID|--session-id/);
-    assert.match(env.init(env.sockets[0]).initialCommand, /&& \/tmp\/teams-codex; exec bash/);
+    assert.equal(env.sockets.length, 0);
+    assert.equal(env.placeholder('codex'), 'No Codex session for this thread');
+    const codexAlice = env.visibleSlots('codex')[0];
     env.context.__teamsAssistantTerminals.activate('claude', false);
-    const aliceSlot = env.visibleSlots()[0];
-    env.context.__teamsAssistantTerminals.activate('codex', false);
+    const claudeAlice = env.visibleSlots()[0];
     env.page.displayed = CHAT_B;
     env.tick();
-    assert.deepEqual(env.visibleSlots(), [aliceSlot]);
-    env.context.__teamsAssistantTerminals.activate('claude', false);
-    assert.equal(env.visibleSlots().length, 1);
-    assert.notEqual(env.visibleSlots()[0], aliceSlot);
-    assert.equal(env.sockets.length, 1);
+    assert.notEqual(env.visibleSlots()[0], claudeAlice);
+    assert.deepEqual(env.visibleSlots('codex'), [codexAlice]);
+    env.context.__teamsAssistantTerminals.activate('codex', false);
+    assert.equal(env.visibleSlots('codex').length, 1);
+    assert.notEqual(env.visibleSlots('codex')[0], codexAlice);
+    assert.equal(env.sockets.length, 0);
+});
+
+test('a Codex conversation session records its thread and is resumed from it', () => {
+    const stored = '11111111-2222-4333-8444-555555555555';
+    const threadFile = `'__USER_HOME__/.cache/teams-claude/codex-threads/${stored}'`;
+    const fresh = environment('codex', false, {threadSessions: true, displayed: CHAT_A});
+    fresh.button('Start').click();
+    fresh.sockets[0].open();
+    assert.equal(fresh.init(fresh.sockets[0]).initialCommand.split('; ').slice(1).join('; '),
+        "export TEAMS_CONVERSATION_ID='19:alice@unq.gbl.spaces'; " +
+        `export TEAMS_CODEX_THREAD_FILE='__USER_HOME__/.cache/teams-claude/codex-threads/${sessionUuid(1)}'; ` +
+        "cd '__USER_HOME__' && /tmp/teams-codex; exec bash --rcfile /tmp/teams-codex-bashrc");
+    assert.equal(fresh.sessions('codex')[CHAT_A.conversationId].sessionId, sessionUuid(1));
+    assert.deepEqual(fresh.sessions('claude'), {});
+    const env = environment('codex', false, {
+        threadSessions: true, displayed: CHAT_A, storedSessions: {codex: {[CHAT_A.conversationId]: {sessionId: stored}}},
+    });
+    assert.equal(env.placeholder('codex'), 'The Codex session of this thread is not running');
+    env.button('Resume').click();
+    env.sockets[0].open();
+    assert.ok(env.init(env.sockets[0]).initialCommand.endsWith(
+        `export TEAMS_CODEX_THREAD_FILE=${threadFile}; cd '__USER_HOME__' && ` +
+        `(thread=$(cat ${threadFile} 2>/dev/null); if [ -n "$thread" ]; then /tmp/teams-codex resume "$thread"; ` +
+        'else /tmp/teams-codex; fi); exec bash --rcfile /tmp/teams-codex-bashrc'));
 });
 
 test('closing the Claude panel stops following conversations and closes every session', () => {
