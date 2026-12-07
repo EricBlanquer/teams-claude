@@ -16,8 +16,22 @@
     var STATUS_CONNECTING = '#f9e2af';
     var STATUS_CONNECTED = '#a6e3a1';
     var STATUS_DISCONNECTED = '#ff6b6b';
+    var SESSION_LIVE = 'live';
+    var SESSION_WORKING = 'working';
+    var SESSION_INDICATOR_STYLE_ID = 'teams-assistant-session-indicators';
+    var SESSION_INDICATOR_DELAY_MS = 300;
+    var CHAT_LIST_TIME_PREFIX = 'time-chat-list-item_';
+    var SESSION_INDICATOR_BASE = 'content:"";display:inline-block;box-sizing:border-box;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;';
+    var SESSION_INDICATOR_STYLES = {live: 'border:2px solid #7c6cf0;', working: 'background:#d97706;'};
+    var CLAUDE_WORKING_TITLE = /^[\u25A0-\u25FF]\uFE0F?\s/;
+    var CLAUDE_IDLE_TITLE = /^\u2733\uFE0F?\s/;
+    var CODEX_STATE_OSC = 7501;
+    var CODEX_STATE = /^state=([a-z]+)(?::|$)/;
+    var CODEX_STATES = {working: SESSION_WORKING, idle: SESSION_LIVE, done: SESSION_LIVE, clear: null};
     var panels = {};
     var activeProvider = 'codex';
+    var sessionStates = {codex: {}, claude: {}};
+    var sessionIndicatorTimer = null;
 
     function shellQuote(value) {
         return "'" + value.replace(/'/g, "'\\''") + "'";
@@ -58,6 +72,54 @@
         var keys = Object.keys(sessions).sort(function(first, second) { return (sessions[second].usedAt || 0) - (sessions[first].usedAt || 0); });
         keys.slice(MAX_STORED_THREADS).forEach(function(old) { delete sessions[old]; });
         localStorage.setItem(storageKey, JSON.stringify(sessions));
+    }
+
+    function cssString(value) {
+        return '"' + value.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\a ') + '"';
+    }
+
+    function sessionIndicatorRules() {
+        var combined = {};
+        PROVIDERS.forEach(function(provider) {
+            Object.keys(sessionStates[provider]).forEach(function(conversationId) {
+                if (combined[conversationId] !== SESSION_WORKING) combined[conversationId] = sessionStates[provider][conversationId];
+            });
+        });
+        return Object.keys(combined).sort().map(function(conversationId) {
+            return '[id=' + cssString(CHAT_LIST_TIME_PREFIX + conversationId) + ']::before{' +
+                SESSION_INDICATOR_BASE + SESSION_INDICATOR_STYLES[combined[conversationId]] + '}';
+        }).join('\n');
+    }
+
+    function renderSessionIndicators() {
+        sessionIndicatorTimer = null;
+        var style = document.getElementById(SESSION_INDICATOR_STYLE_ID);
+        if (!style) {
+            style = document.createElement('style');
+            style.id = SESSION_INDICATOR_STYLE_ID;
+            (document.head || document.documentElement).appendChild(style);
+        }
+        var rules = sessionIndicatorRules();
+        if (style.textContent !== rules) style.textContent = rules;
+    }
+
+    function setSessionState(provider, conversationId, state) {
+        var states = sessionStates[provider];
+        if (!conversationId || (states[conversationId] || null) === state) return;
+        if (state) states[conversationId] = state;
+        else delete states[conversationId];
+        clearTimeout(sessionIndicatorTimer);
+        sessionIndicatorTimer = setTimeout(renderSessionIndicators, SESSION_INDICATOR_DELAY_MS);
+    }
+
+    function claudeTitleState(title) {
+        if (CLAUDE_WORKING_TITLE.test(title)) return SESSION_WORKING;
+        return CLAUDE_IDLE_TITLE.test(title) ? SESSION_LIVE : null;
+    }
+
+    function codexOscState(data) {
+        var match = CODEX_STATE.exec(data);
+        return match && Object.prototype.hasOwnProperty.call(CODEX_STATES, match[1]) ? CODEX_STATES[match[1]] : undefined;
     }
 
     function displayedConversation() {
@@ -343,6 +405,7 @@ function createTerminal(provider) {
         if (slot.term) slot.term.dispose();
         slot.ws = slot.term = slot.fitAddon = slot.startButton = null;
         setStatus(slot, STATUS_DISCONNECTED);
+        setSessionState(provider, slot.conversationId, null);
     }
 
     function liveSession(slot) {
@@ -537,6 +600,11 @@ function createTerminal(provider) {
         term.loadAddon(webLinksAddon);
         term.open(slot.container);
         fitTerminal();
+        function followActivity(state) {
+            if (slot.term === term && state !== undefined) setSessionState(provider, slot.conversationId, state);
+        }
+        if (provider === 'claude') term.onTitleChange(function(title) { followActivity(claudeTitleState(title)); });
+        else term.parser.registerOscHandler(CODEX_STATE_OSC, function(data) { followActivity(codexOscState(data)); return true; });
 
         var ws;
         try { ws = slot.ws = new WebSocket(TERMINAL_HOST); }
@@ -548,6 +616,7 @@ function createTerminal(provider) {
 
         ws.onopen = function() {
             setStatus(slot, STATUS_CONNECTED);
+            setSessionState(provider, slot.conversationId, SESSION_LIVE);
             fitTerminal();
             if (isOpen && slot === current) scrollChatToBottom();
             ws.send(JSON.stringify({
@@ -574,9 +643,13 @@ function createTerminal(provider) {
 
         ws.onclose = function() {
             setStatus(slot, STATUS_DISCONNECTED);
+            setSessionState(provider, slot.conversationId, null);
             term.write('\r\n\x1b[31m[Disconnected]\x1b[0m\r\n');
         };
-        ws.onerror = function() { setStatus(slot, STATUS_DISCONNECTED); };
+        ws.onerror = function() {
+            setStatus(slot, STATUS_DISCONNECTED);
+            setSessionState(provider, slot.conversationId, null);
+        };
 
         // Intercept Ctrl+V to check clipboard for images
         term.attachCustomKeyEventHandler(function(e) {

@@ -24,6 +24,7 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
     const openedLinks = [];
     const listeners = {};
     const intervals = [];
+    const timers = [];
     const clock = {now: START_TIME};
     const page = {displayed};
     const storage = new Map([['teams-terminal-provider', savedProvider]]);
@@ -52,7 +53,7 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
     }
     const main = element();
     const document = {
-        body: element(), createElement: element,
+        body: element(), head: element(), createElement: element,
         querySelector: () => main,
         querySelectorAll: () => [],
         getElementById: id => elements.find(node => node.id === id && node.isConnected),
@@ -71,7 +72,11 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
         toggle.onclick = () => { toggle.clicked = true; };
     }
     class Terminal {
-        constructor(options) { this.options = options; this.addons = []; this.cols = 80; this.rows = 24; this.output = ''; terminals.push(this); }
+        constructor(options) {
+            this.options = options; this.addons = []; this.cols = 80; this.rows = 24; this.output = ''; this.oscHandlers = {};
+            this.parser = {registerOscHandler: (ident, handler) => { this.oscHandlers[ident] = handler; return {dispose() {}}; }};
+            terminals.push(this);
+        }
         loadAddon(addon) { this.addons.push(addon); }
         open(container) { this.container = container; }
         focus() { this.focused = true; }
@@ -79,6 +84,7 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
         write(text) { this.output += text; }
         attachCustomKeyEventHandler(handler) { this.keyHandler = handler; }
         onData(handler) { this.input = handler; }
+        onTitleChange(handler) { this.titleHandler = handler; }
     }
     class WebSocket {
         constructor(url) { this.url = url; this.readyState = 0; this.sent = []; sockets.push(this); }
@@ -93,7 +99,8 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
         ResizeObserver: class { observe() {} },
         localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
         addEventListener: (name, handler) => { listeners[name] = handler; },
-        setTimeout() {}, clearTimeout() {},
+        setTimeout: (handler, delay) => timers.push({handler, delay, cleared: false}),
+        clearTimeout: id => { if (timers[id - 1]) timers[id - 1].cleared = true; },
         setInterval: (handler, delay) => intervals.push({handler, delay, cleared: false}),
         clearInterval: id => { intervals[id - 1].cleared = true; },
         Date: {now: () => clock.now},
@@ -114,9 +121,15 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
     const placeholder = (provider = 'claude') => visibleSlots(provider)[0].children[0].children[0].textContent;
     const init = socket => socket.sent.find(message => message.type === 'init');
     const sessions = (provider = 'claude') => JSON.parse(storage.get(`teams-${provider}-thread-sessions`) || '{}');
+    const flush = () => timers.filter(timer => !timer.cleared).forEach(timer => { timer.cleared = true; timer.handler(); });
+    const indicatorStyle = () => document.getElementById('teams-assistant-session-indicators');
+    const indicators = () => Object.fromEntries((indicatorStyle()?.textContent || '').split('\n').filter(Boolean).map(rule => {
+        const [, id, declarations] = /^\[id="time-chat-list-item_(.*)"\]::before\{(.*)\}$/.exec(rule);
+        return [id, declarations.includes('background:') ? 'working' : 'live'];
+    }));
     return {
         context, elements, sockets, terminals, openedLinks, storage, listeners, document, intervals, clock, page,
-        tick, button, title, visibleSlots, placeholder, init, sessions,
+        tick, button, title, visibleSlots, placeholder, init, sessions, flush, indicatorStyle, indicators,
     };
 }
 
@@ -348,6 +361,8 @@ test('beyond the live session limit the least recently shown idle session is clo
         env.button('Start').click();
         env.sockets[index].open();
     });
+    env.flush();
+    assert.equal(Object.keys(env.indicators()).length, 8);
     env.clock.now += 120_000;
     env.sockets[0].onmessage({data: JSON.stringify({type: 'output', data: 'still working'})});
     env.page.displayed = conversations[8];
@@ -357,6 +372,9 @@ test('beyond the live session limit the least recently shown idle session is clo
     assert.ok(env.sockets[1].closed);
     assert.ok(env.terminals[1].disposed);
     assert.equal(env.sockets.filter(socket => socket.closed).length, 1);
+    env.flush();
+    assert.equal(env.indicators()[conversations[1].conversationId], undefined);
+    assert.equal(env.indicators()[conversations[0].conversationId], 'live');
     env.page.displayed = conversations[1];
     env.tick();
     assert.equal(env.placeholder(), 'The Claude session of this thread was closed to limit memory use');
@@ -420,4 +438,113 @@ test('disabled thread sessions keep a single Claude session without following co
     env.sockets[0].open();
     assert.doesNotMatch(env.init(env.sockets[0]).initialCommand, /TEAMS_CONVERSATION_ID|--session-id/);
     assert.equal(env.title(), 'Claude Terminal');
+});
+
+test('the chat list marks the conversations of live Claude sessions and those Claude is working on', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    assert.equal(env.indicatorStyle(), undefined);
+    env.sockets[0].open();
+    assert.equal(env.indicatorStyle(), undefined);
+    env.flush();
+    assert.equal(env.indicatorStyle().textContent,
+        '[id="time-chat-list-item_19:alice@unq.gbl.spaces"]::before{content:"";display:inline-block;box-sizing:border-box;' +
+        'width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;border:2px solid #7c6cf0;}');
+    assert.ok(env.document.head.children.includes(env.indicatorStyle()));
+    const claude = env.terminals[0];
+    claude.titleHandler('Claude Code');
+    claude.titleHandler('✳ Claude Code');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'live'});
+    claude.titleHandler('◐ Réponse simple ok');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'working'});
+    claude.titleHandler('◑ Réponse simple ok');
+    claude.titleHandler('✳ Réponse simple ok');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'live'});
+    claude.titleHandler('eric@eric: ~');
+    env.flush();
+    assert.deepEqual(env.indicators(), {});
+    claude.titleHandler('✳ Claude Code');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'live'});
+    env.sockets[0].onclose();
+    env.flush();
+    assert.deepEqual(env.indicators(), {});
+});
+
+test('the chat list follows the Codex state sequence and ignores other OSC 7501 payloads', () => {
+    const env = environment('codex', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    const osc = env.terminals[0].oscHandlers[7501];
+    assert.equal(osc('state=idle:app=codex'), true);
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'live'});
+    osc('state=working:app=codex');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'working'});
+    assert.equal(osc('?'), true);
+    osc('state=unknown:app=codex');
+    osc('state=constructor');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'working'});
+    osc('state=done:app=codex');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'live'});
+    osc('state=clear');
+    env.flush();
+    assert.deepEqual(env.indicators(), {});
+    assert.equal(env.terminals[0].titleHandler, undefined);
+});
+
+test('one indicator per conversation shows work by either assistant, and a replaced session leaves it', () => {
+    const quoted = {kind: 'chat', conversationId: '19:a"b\\c@thread.v2', threadType: 'GroupChat', title: 'Quoted'};
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    env.context.__teamsAssistantTerminals.activate('codex', false);
+    env.button('Start').click();
+    env.sockets[1].open();
+    env.terminals[0].titleHandler('◐ Analyse');
+    env.terminals[1].oscHandlers[7501]('state=idle:app=codex');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'working'});
+    assert.equal(env.indicatorStyle().textContent.split('\n').length, 1);
+    env.terminals[0].titleHandler('✳ Analyse');
+    env.terminals[1].oscHandlers[7501]('state=working:app=codex');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'working'});
+    env.terminals[1].oscHandlers[7501]('state=done:app=codex');
+    env.context.__teamsAssistantTerminals.activate('claude', false);
+    env.elements.find(node => node.title === 'New conversation').click();
+    env.terminals[0].titleHandler('◐ stale');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'live'});
+    env.sockets[2].open();
+    env.page.displayed = quoted;
+    env.tick();
+    env.button('Start').click();
+    env.sockets[3].open();
+    env.terminals[3].titleHandler('◐ Citation');
+    env.flush();
+    assert.match(env.indicatorStyle().textContent, /\[id="time-chat-list-item_19:a\\"b\\\\c@thread\.v2"\]::before\{[^}]*background:#d97706;\}/);
+    env.sockets.slice(1).forEach(socket => socket.onclose());
+    env.flush();
+    assert.deepEqual(env.indicators(), {});
+});
+
+test('a session bound to no conversation, or a single session per assistant, marks no conversation', () => {
+    const unbound = environment('claude', false, {threadSessions: true});
+    unbound.button('Start').click();
+    unbound.sockets[0].open();
+    unbound.terminals[0].titleHandler('◐ Travail');
+    unbound.flush();
+    assert.equal(unbound.indicatorStyle(), undefined);
+    const single = environment('claude', false, {displayed: CHAT_A});
+    single.sockets[0].open();
+    single.terminals[0].titleHandler('◐ Travail');
+    single.flush();
+    assert.equal(single.indicatorStyle(), undefined);
 });
