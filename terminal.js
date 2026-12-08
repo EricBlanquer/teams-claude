@@ -164,7 +164,7 @@
     function activate(provider, focus) {
         if (PROVIDERS.indexOf(provider) === -1) return;
         if (!panels[provider] || !panels[provider].panel.isConnected) createTerminal(provider);
-        if (!panels[provider]) return;
+        if (!panels[provider] || !panels[provider].panel.isConnected) return;
         activeProvider = provider;
         PROVIDERS.forEach(function(name) {
             var entry = panels[name];
@@ -181,7 +181,7 @@
     window.addEventListener('keydown', function(event) {
         if (event.key !== '`' || !event.ctrlKey) return;
         var entry = panels[activeProvider];
-        if (!entry || !entry.panel.isConnected) return;
+        if (!entry || !entry.toggle.isConnected) return;
         event.preventDefault();
         event.stopImmediatePropagation();
         entry.toggle.click();
@@ -303,7 +303,7 @@ function createTerminal(provider) {
     panel.appendChild(termContainer);
     mainArea.appendChild(panel);
 
-    var toggleBtn = document.createElement('div');
+    var toggleBtn = document.getElementById(provider + '-terminal-toggle') || document.createElement('div');
     toggleBtn.id = provider + '-terminal-toggle';
     toggleBtn.textContent = '>';
     toggleBtn.title = label + ' Terminal (Ctrl+`)';
@@ -479,32 +479,22 @@ function createTerminal(provider) {
     toggleBtn.onclick = togglePanel;
     header.ondblclick = togglePanel;
     minimizeBtn.onclick = function(e) { e.stopPropagation(); togglePanel(); };
+    closeBtn.ondblclick = function(e) { e.stopPropagation(); };
     closeBtn.onclick = function(e) {
         e.stopPropagation();
-        if (closeBtn._minimizing) { closeBtn._minimizing = false; return; }
         if (closeBtn._confirming) {
+            if (e.detail > 1) return;
             closeBtn._confirming = false;
             panel.remove();
-            toggleBtn.remove();
+            toggleBtn.onclick = function() { activate(provider, true); };
+            toggleBtn.style.display = 'flex';
             if (followTimer) clearInterval(followTimer);
             Object.keys(slots).forEach(function(key) { closeSlot(slots[key]); });
             return;
         }
         closeBtn._confirming = true;
-        closeBtn.textContent = 'Close? \u2715';
+        closeBtn.textContent = 'Close all sessions? \u2715';
         closeBtn.style.color = '#f38ba8';
-        var minBtn = document.createElement('span');
-        minBtn.textContent = ' Minimize \u25BC';
-        minBtn.style.cssText = 'color:#a6e3a1;cursor:pointer;margin-left:8px;';
-        minBtn.onclick = function(ev) {
-            ev.stopPropagation();
-            closeBtn._minimizing = true;
-            closeBtn._confirming = false;
-            closeBtn.textContent = '\u2715';
-            closeBtn.style.color = '';
-            togglePanel();
-        };
-        closeBtn.appendChild(minBtn);
         setTimeout(function() {
             if (closeBtn._confirming) {
                 closeBtn._confirming = false;

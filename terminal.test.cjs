@@ -45,7 +45,7 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
             setAttribute(key, value) { this[key] = value; },
             querySelectorAll() { return []; },
             querySelector() { return null; },
-            remove() { this.isConnected = false; },
+            remove() { detach(this); },
             click() { this.onclick?.({ stopPropagation() {} }); },
         };
         elements.push(node);
@@ -235,6 +235,7 @@ test('closing one assistant keeps the other session reachable', () => {
     close.click();
     assert.equal(env.document.getElementById('claude-terminal-panel'), undefined);
     assert.equal(env.document.getElementById('codex-terminal-panel').style.display, 'flex');
+    assert.equal(env.document.getElementById('claude-terminal-toggle').style.display, 'none');
     assert.ok(env.sockets[0].closed);
     assert.ok(env.terminals[0].disposed);
 });
@@ -429,6 +430,48 @@ test('closing the Claude panel stops following conversations and closes every se
     assert.ok(env.intervals.every(interval => interval.cleared));
     assert.ok(env.sockets.every(socket => socket.closed));
     assert.ok(env.terminals.every(terminal => terminal.disposed));
+});
+
+test('only a deliberate second click on Close closes the sessions, never a double-click', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    const close = env.elements.find(node => node.title === 'Close');
+    close.onclick({detail: 1, stopPropagation() {}});
+    assert.deepEqual(close.children, []);
+    close.onclick({detail: 2, stopPropagation() {}});
+    let bubbled = false;
+    close.ondblclick?.({stopPropagation() { bubbled = true; }});
+    assert.ok(bubbled);
+    assert.equal(env.document.getElementById('claude-terminal-panel').isConnected, true);
+    assert.ok(!env.sockets[0].closed);
+    close.onclick({detail: 1, stopPropagation() {}});
+    assert.equal(env.document.getElementById('claude-terminal-panel'), undefined);
+    assert.ok(env.sockets[0].closed);
+});
+
+test('a closed terminal is reopened by its button or the shortcut, offering to resume its sessions', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    const close = env.elements.find(node => node.title === 'Close');
+    close.click();
+    close.click();
+    const toggle = env.document.getElementById('claude-terminal-toggle');
+    assert.equal(toggle.style.display, 'flex');
+    toggle.click();
+    const panel = env.document.getElementById('claude-terminal-panel');
+    assert.equal(panel.style.height, '350px');
+    assert.equal(env.document.getElementById('claude-terminal-toggle'), toggle);
+    assert.equal(env.elements.filter(node => node.id === 'claude-terminal-toggle' && node.isConnected).length, 1);
+    assert.equal(toggle.style.display, 'none');
+    assert.equal(env.placeholder(), 'The Claude session of this thread is not running');
+    assert.equal(env.sockets.length, 1);
+    const reopenedClose = env.elements.find(node => node.title === 'Close' && node.isConnected && node !== close);
+    reopenedClose.click();
+    reopenedClose.click();
+    env.listeners.keydown({key: '`', ctrlKey: true, preventDefault() {}, stopImmediatePropagation() {}});
+    assert.equal(env.document.getElementById('claude-terminal-panel').style.height, '350px');
 });
 
 test('disabled thread sessions keep a single Claude session without following conversations', () => {
