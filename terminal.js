@@ -259,7 +259,7 @@ function createTerminal(provider) {
         b.style.cssText =
             'background:none;border:1px solid #555;color:#ccc;cursor:pointer;' +
             'border-radius:3px;padding:1px 8px;font-size:12px;line-height:18px;display:inline-flex;align-items:center;justify-content:center;outline:none;';
-        b.onmouseenter = function() { b.style.background = '#444'; };
+        b.onmouseenter = function() { if (!b.disabled) b.style.background = '#444'; };
         b.onmouseleave = function() { b.style.background = 'none'; };
         b.onmouseup = function() { setTimeout(focusTerminal, 50); };
         return b;
@@ -319,7 +319,6 @@ function createTerminal(provider) {
     var panelHeight = parseInt(localStorage.getItem('codex-terminal-height') || localStorage.getItem('claude-terminal-height')) || 350;
     var slots = {};
     var current = null;
-    var followTimer = null;
 
     function sendInput(slot, data) {
         if (slot && slot.ws && slot.ws.readyState === 1) {
@@ -364,6 +363,7 @@ function createTerminal(provider) {
             statusDot.style.background = slot.status;
             if (threaded && !slot.term && !slot.startButton) renderPlaceholder(slot);
             fitTerminal();
+            refreshCloseButton();
         }
         slot.shownAt = Date.now();
         return slot;
@@ -406,6 +406,7 @@ function createTerminal(provider) {
         slot.ws = slot.term = slot.fitAddon = slot.startButton = null;
         setStatus(slot, STATUS_DISCONNECTED);
         setSessionState(provider, slot.conversationId, null);
+        refreshCloseButton();
     }
 
     function liveSession(slot) {
@@ -479,29 +480,49 @@ function createTerminal(provider) {
     toggleBtn.onclick = togglePanel;
     header.ondblclick = togglePanel;
     minimizeBtn.onclick = function(e) { e.stopPropagation(); togglePanel(); };
+    var closeArmedSlot = null;
+    var closeArmTimer = null;
+
+    function disarmClose() {
+        if (closeArmTimer) clearTimeout(closeArmTimer);
+        closeArmedSlot = closeArmTimer = null;
+        closeBtn.textContent = '\u2715';
+        closeBtn.style.color = '';
+    }
+
+    function refreshCloseButton() {
+        var disabled = threaded && !(current && current.term);
+        if (closeArmedSlot && (disabled || closeArmedSlot !== current)) disarmClose();
+        closeBtn.disabled = disabled;
+        closeBtn.style.opacity = disabled ? '0.4' : '';
+        closeBtn.style.cursor = disabled ? 'default' : 'pointer';
+    }
+
+    function closeCurrentSession() {
+        if (threaded) {
+            closeSlot(current);
+            renderPlaceholder(current);
+            return;
+        }
+        panel.remove();
+        toggleBtn.onclick = function() { activate(provider, true); };
+        toggleBtn.style.display = 'flex';
+        closeSlot(current);
+    }
+
     closeBtn.ondblclick = function(e) { e.stopPropagation(); };
     closeBtn.onclick = function(e) {
         e.stopPropagation();
-        if (closeBtn._confirming) {
+        if (closeArmedSlot) {
             if (e.detail > 1) return;
-            closeBtn._confirming = false;
-            panel.remove();
-            toggleBtn.onclick = function() { activate(provider, true); };
-            toggleBtn.style.display = 'flex';
-            if (followTimer) clearInterval(followTimer);
-            Object.keys(slots).forEach(function(key) { closeSlot(slots[key]); });
+            disarmClose();
+            closeCurrentSession();
             return;
         }
-        closeBtn._confirming = true;
-        closeBtn.textContent = 'Close all sessions? \u2715';
+        closeArmedSlot = current;
+        closeBtn.textContent = 'Close this session? \u2715';
         closeBtn.style.color = '#f38ba8';
-        setTimeout(function() {
-            if (closeBtn._confirming) {
-                closeBtn._confirming = false;
-                closeBtn.textContent = '\u2715';
-                closeBtn.style.color = '';
-            }
-        }, 3000);
+        closeArmTimer = setTimeout(disarmClose, 3000);
     };
 
     var resizing = false;
@@ -590,6 +611,7 @@ function createTerminal(provider) {
         term.loadAddon(webLinksAddon);
         term.open(slot.container);
         fitTerminal();
+        refreshCloseButton();
         function followActivity(state) {
             if (slot.term === term && state !== undefined) setSessionState(provider, slot.conversationId, state);
         }
@@ -767,7 +789,7 @@ function createTerminal(provider) {
     }, threaded ? followConversation : null);
     if (threaded) {
         followConversation();
-        followTimer = setInterval(function() {
+        setInterval(function() {
             if (activeProvider === provider && panel.isConnected) followConversation();
         }, CONVERSATION_POLL_MS);
     } else {
