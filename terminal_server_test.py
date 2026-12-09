@@ -13,6 +13,8 @@ from pathlib import Path
 
 import websockets
 
+import thread_session
+
 
 SERVER = Path(__file__).with_name("terminal_server.py")
 ORIGIN = "https://teams.cloud.microsoft"
@@ -75,7 +77,7 @@ class TerminalServerTest(unittest.TestCase):
 
     def test_websocket_origin_and_endpoint_are_restricted(self):
         async def exercise():
-            for path in ("/shell", "/open-url"):
+            for path in ("/shell", "/open-url", "/thread-session"):
                 uri = f"ws://127.0.0.1:{self.port}{path}"
                 with self.assertRaises(websockets.exceptions.InvalidStatusCode):
                     async with websockets.connect(uri):
@@ -130,6 +132,55 @@ class TerminalServerTest(unittest.TestCase):
             ]
             for message in messages:
                 async with websockets.connect(f"ws://127.0.0.1:{self.port}/open-url", origin=ORIGIN) as websocket:
+                    await websocket.send(message)
+                    await asyncio.wait_for(websocket.wait_closed(), 2)
+                    self.assertEqual(1008, websocket.close_code)
+        asyncio.run(exercise())
+
+    def test_thread_session_lookup_reports_where_the_session_of_a_thread_is_kept(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory, "home")
+            remote_record = "22222222-2222-4222-8222-222222222222"
+            hosts = home / ".config" / "conversation-history" / "hosts.json"
+            hosts.parent.mkdir(parents=True)
+            hosts.write_text(json.dumps({"hosts": [{"name": "eric", "ssh": "eric"},
+                                                   {"name": socket.gethostname().split(".", 1)[0], "ssh": "local"}]}))
+            fake_bin = Path(directory, "bin")
+            fake_bin.mkdir()
+            (fake_bin / "ssh").write_text(f"#!/bin/sh\necho {remote_record}\n")
+            (fake_bin / "ssh").chmod(0o700)
+            conversation = "19:alice@unq.gbl.spaces"
+            thread_session.write_session(thread_session.session_path(home, "claude", conversation),
+                                         "11111111-1111-4111-8111-111111111111")
+            process, port = start_server({"HOME": str(home), "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]})
+            try:
+                async def lookup(provider, conversation):
+                    async with websockets.connect(f"ws://127.0.0.1:{port}/thread-session", origin=ORIGIN) as websocket:
+                        await websocket.send(json.dumps({"provider": provider, "conversation": conversation}))
+                        return json.loads(await asyncio.wait_for(websocket.recv(), 10))
+
+                self.assertEqual(asyncio.run(lookup("claude", conversation)),
+                                 {"here": True, "elsewhere": ["eric"], "unreachable": []})
+                self.assertEqual(asyncio.run(lookup("codex", "--new")),
+                                 {"here": False, "elsewhere": ["eric"], "unreachable": []})
+                self.assertEqual(sorted(path.parent.name for path in (home / ".cache").rglob("*") if path.is_file()), ["claude"])
+            finally:
+                process.terminate()
+                process.communicate(timeout=5)
+
+    def test_thread_session_lookup_rejects_invalid_requests(self):
+        async def exercise():
+            messages = [
+                "invalid JSON", "[]", json.dumps({"provider": "bash", "conversation": "19:a@thread.v2"}),
+                json.dumps({"provider": ["claude"], "conversation": "19:a@thread.v2"}),
+                json.dumps({"provider": "claude", "conversation": None}),
+                json.dumps({"provider": "claude", "conversation": ""}),
+                json.dumps({"provider": "claude", "conversation": "19:a b@thread.v2"}),
+                json.dumps({"provider": "claude", "conversation": "19:a@thread.v2\n"}),
+                json.dumps({"provider": "claude", "conversation": "x" * 513}),
+            ]
+            for message in messages:
+                async with websockets.connect(f"ws://127.0.0.1:{self.port}/thread-session", origin=ORIGIN) as websocket:
                     await websocket.send(message)
                     await asyncio.wait_for(websocket.wait_closed(), 2)
                     self.assertEqual(1008, websocket.close_code)

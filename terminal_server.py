@@ -11,6 +11,7 @@ import os
 import pty
 import signal
 import struct
+import sys
 import termios
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -22,6 +23,10 @@ ORIGIN = "https://teams.cloud.microsoft"
 MAX_MESSAGE_SIZE = 1024 * 1024
 MAX_COMMAND_SIZE = 16384
 MAX_URL_SIZE = 16384
+MAX_CONVERSATION_SIZE = 512
+THREAD_SESSION = Path(__file__).with_name("thread_session.py")
+SESSION_PROVIDERS = {"claude", "codex"}
+LOCATE_TIMEOUT = 30
 BROWSER_WAITERS = set()
 HEALTH_RESPONSE = b"ready " + hashlib.sha256(Path(__file__).read_bytes()).hexdigest().encode() + b"\n"
 
@@ -169,9 +174,54 @@ async def open_browser_link(websocket):
     await websocket.close()
 
 
+async def locate_thread_session(websocket):
+    try:
+        message = json.loads(await asyncio.wait_for(websocket.recv(), 10))
+        provider = message.get("provider")
+        conversation = message.get("conversation")
+        if provider not in SESSION_PROVIDERS:
+            raise ValueError("Invalid provider")
+        if not isinstance(conversation, str) or not 0 < len(conversation) <= MAX_CONVERSATION_SIZE:
+            raise ValueError("Invalid conversation")
+        if any(character.isspace() or not character.isprintable() for character in conversation):
+            raise ValueError("Invalid conversation")
+    except (asyncio.TimeoutError, TypeError, ValueError, AttributeError, websockets.ConnectionClosed):
+        await websocket.close(code=1008, reason="Invalid session lookup")
+        return
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, str(THREAD_SESSION), provider, "--conversation=" + conversation, "--locate",
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(), LOCATE_TIMEOUT)
+    except asyncio.TimeoutError:
+        output = b""
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    try:
+        if process.returncode != 0:
+            raise ValueError("Session lookup failed")
+        location = json.loads(output)
+    except ValueError:
+        await websocket.close(code=1011, reason="Session lookup failed")
+        return
+    try:
+        await websocket.send(json.dumps(location))
+    except websockets.ConnectionClosed:
+        return
+    await websocket.close()
+
+
 async def handle_terminal(websocket, path):
     if path == "/open-url":
         await open_browser_link(websocket)
+        return
+    if path == "/thread-session":
+        await locate_thread_session(websocket)
         return
     if path != "/shell":
         await websocket.close(code=1008, reason="Invalid endpoint")

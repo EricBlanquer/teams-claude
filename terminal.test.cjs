@@ -20,6 +20,7 @@ function threadLaunch(provider, conversation, extra = '') {
 function environment(savedProvider, legacy = false, {threadSessions = false, displayed = null, storedSessions = null} = {}) {
     const elements = [];
     const sockets = [];
+    const lookups = [];
     const terminals = [];
     const openedLinks = [];
     const listeners = {};
@@ -87,7 +88,7 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
         onTitleChange(handler) { this.titleHandler = handler; }
     }
     class WebSocket {
-        constructor(url) { this.url = url; this.readyState = 0; this.sent = []; sockets.push(this); }
+        constructor(url) { this.url = url; this.readyState = 0; this.sent = []; (url.endsWith('/thread-session') ? lookups : sockets).push(this); }
         open() { this.readyState = 1; this.onopen(); }
         send(message) { this.sent.push(JSON.parse(message)); }
         close() { this.readyState = 3; this.closed = true; }
@@ -127,9 +128,13 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
         const [, id, declarations] = /^\[id="time-chat-list-item_(.*)"\]::before\{(.*)\}$/.exec(rule);
         return [id, declarations.includes('background:') ? 'working' : 'live'];
     }));
+    const answer = (socket, location) => {
+        socket.open();
+        socket.onmessage({data: typeof location === 'string' ? location : JSON.stringify(location)});
+    };
     return {
-        context, elements, sockets, terminals, openedLinks, storage, listeners, document, intervals, clock, page,
-        tick, button, title, visibleSlots, placeholder, init, sessions, flush, indicatorStyle, indicators,
+        context, elements, sockets, lookups, terminals, openedLinks, storage, listeners, document, intervals, clock, page,
+        tick, button, title, visibleSlots, placeholder, init, sessions, flush, indicatorStyle, indicators, answer,
     };
 }
 
@@ -382,6 +387,82 @@ test('beyond the live session limit the least recently shown idle session is clo
     env.button('Resume').click();
     env.sockets.at(-1).open();
     assert.ok(env.init(env.sockets.at(-1)).initialCommand.endsWith(threadLaunch('claude', conversations[1].conversationId)));
+});
+
+test('a thread whose session is on another machine offers to resume it here', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    assert.equal(env.placeholder(), 'No Claude session for this thread on this machine');
+    assert.equal(env.lookups.length, 1);
+    assert.equal(env.lookups[0].url, 'ws://localhost:__TERMINAL_PORT__/thread-session');
+    env.answer(env.lookups[0], {here: false, elsewhere: ['eric'], unreachable: []});
+    assert.deepEqual(env.lookups[0].sent, [{provider: 'claude', conversation: CHAT_A.conversationId}]);
+    assert.equal(env.placeholder(), 'The Claude session of this thread is on eric');
+    assert.equal(env.button('Resume').title, 'Continue here the Claude session of this thread from eric');
+    assert.equal(env.sockets.length, 0);
+    env.button('Resume').click();
+    env.sockets[0].open();
+    assert.equal(env.init(env.sockets[0]).initialCommand.split('; ').slice(1).join('; '),
+        threadLaunch('claude', CHAT_A.conversationId));
+    assert.deepEqual(Object.keys(env.sessions()), [CHAT_A.conversationId]);
+});
+
+test('the session lookup tells a thread without any session from one only checked on this machine', () => {
+    const env = environment('codex', false, {threadSessions: true, displayed: CHAT_A});
+    env.answer(env.lookups[0], {here: false, elsewhere: [], unreachable: []});
+    assert.deepEqual(env.lookups[0].sent, [{provider: 'codex', conversation: CHAT_A.conversationId}]);
+    assert.equal(env.placeholder('codex'), 'No Codex session for this thread');
+    assert.ok(env.button('Start'));
+    env.page.displayed = CHAT_B;
+    env.tick();
+    env.answer(env.lookups[1], {here: false, elsewhere: [], unreachable: ['eric']});
+    assert.equal(env.placeholder('codex'), 'No Codex session for this thread on this machine');
+    const recorded = environment('codex', false, {threadSessions: true, displayed: CHAT_A});
+    recorded.answer(recorded.lookups[0], {here: true, elsewhere: ['eric'], unreachable: []});
+    assert.equal(recorded.placeholder('codex'), 'The Codex session of this thread is not running');
+    assert.equal(recorded.button('Resume').title, 'Resume the Codex session of this thread');
+});
+
+test('the session lookup runs at most once a minute per thread and ignores stale or invalid answers', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    const first = env.lookups[0];
+    env.page.displayed = CHAT_B;
+    env.tick();
+    env.page.displayed = CHAT_A;
+    env.tick();
+    assert.equal(env.lookups.length, 2);
+    env.clock.now += 60000;
+    env.page.displayed = CHAT_B;
+    env.tick();
+    env.page.displayed = CHAT_A;
+    env.tick();
+    assert.equal(env.lookups.length, 4);
+    env.answer(first, {here: false, elsewhere: ['eric'], unreachable: []});
+    assert.equal(env.placeholder(), 'No Claude session for this thread on this machine');
+    for (const invalid of ['not JSON', 'null', {here: 'no', elsewhere: [], unreachable: []},
+        {here: false, elsewhere: 'eric', unreachable: []}, {here: false, elsewhere: [''], unreachable: []},
+        {here: false, elsewhere: [], unreachable: [1]}]) {
+        env.answer(env.lookups[3], invalid);
+        assert.equal(env.placeholder(), 'No Claude session for this thread on this machine');
+    }
+    env.lookups[3].onmessage({data: JSON.stringify({here: false, elsewhere: ['eric'], unreachable: []})});
+    assert.equal(env.placeholder(), 'The Claude session of this thread is on eric');
+});
+
+test('a session started before the lookup answers stays displayed', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    env.answer(env.lookups[0], {here: false, elsewhere: ['eric'], unreachable: []});
+    assert.deepEqual(env.visibleSlots(), [env.terminals[0].container]);
+    assert.equal(env.button('Resume'), undefined);
+});
+
+test('no session lookup without a displayed conversation or with a single session per assistant', () => {
+    const unbound = environment('claude', false, {threadSessions: true});
+    assert.equal(unbound.placeholder(), 'No Teams conversation is displayed');
+    const single = environment('claude', false, {displayed: CHAT_A});
+    single.sockets[0].open();
+    assert.deepEqual([unbound.lookups.length, single.lookups.length], [0, 0]);
 });
 
 test('each assistant follows conversations only while it is displayed', () => {

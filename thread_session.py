@@ -99,8 +99,8 @@ def remember_reachability(home, host, reached):
     marker.touch()
 
 
-def remote_candidates(home, provider, key, local_host):
-    candidates = []
+def remote_records(home, provider, key, local_host):
+    records, unreachable = [], []
     for host in other_hosts(home, local_host):
         if recently_unreachable(home, host):
             reached, remote = False, None
@@ -108,10 +108,25 @@ def remote_candidates(home, provider, key, local_host):
             remote, reached = remote_session(host, provider, key)
             remember_reachability(home, host, reached)
         if not reached:
-            note(f"{host['name']} is unreachable: a session of this thread there is not continued")
+            unreachable.append(host["name"])
         elif remote:
-            candidates.append((host["name"], remote))
+            records.append((host["name"], remote))
+    return records, unreachable
+
+
+def remote_candidates(home, provider, key, local_host):
+    candidates, unreachable = remote_records(home, provider, key, local_host)
+    for name in unreachable:
+        note(f"{name} is unreachable: a session of this thread there is not continued")
     return candidates
+
+
+def locate_session(provider, conversation, home=None, local_host=None):
+    home = home or Path.home()
+    local_host = local_host or machine_name()
+    records, unreachable = remote_records(home, provider, conversation, local_host)
+    return {"here": read_session(session_path(home, provider, conversation)) is not None,
+            "elsewhere": [host for host, _ in records], "unreachable": unreachable}
 
 
 def conv_executable(home):
@@ -228,7 +243,14 @@ def main(argv=None):
     parser.add_argument("--conversation", help="Teams conversation thread id; omitted for the session bound to none")
     parser.add_argument("--new", action="store_true", help="start a new session for the conversation")
     parser.add_argument("--earlier-session", help="Claude session id that an earlier version kept in Teams for it")
+    parser.add_argument("--locate", action="store_true",
+                        help="print as JSON which machines keep a session of the conversation, without opening it")
     arguments = parser.parse_args(argv)
+    if arguments.locate:
+        if not arguments.conversation:
+            parser.error("--locate needs --conversation")
+        print(json.dumps(locate_session(arguments.provider, arguments.conversation)))
+        return
     open_session(arguments.provider, arguments.conversation, arguments.new, earlier=arguments.earlier_session)
 
 

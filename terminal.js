@@ -12,6 +12,7 @@
     var MAX_LIVE_SESSIONS = 8;
     var IDLE_SESSION_MS = 120000;
     var MAX_STORED_THREADS = 200;
+    var SESSION_LOOKUP_MS = 60000;
     var EARLIER_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     var STATUS_CONNECTING = '#f9e2af';
     var STATUS_CONNECTED = '#a6e3a1';
@@ -195,6 +196,7 @@ function createTerminal(provider) {
     if (document.getElementById(panelId)) return;
 
     var TERMINAL_HOST = 'ws://localhost:__TERMINAL_PORT__/shell';
+    var SESSION_LOOKUP_HOST = 'ws://localhost:__TERMINAL_PORT__/thread-session';
 
     // --- Find the main conversation area (grid-area: main) ---
     var mainArea = document.querySelector('[class*="AppLayoutArea"][class*="___e1b8f60"]') ||
@@ -347,6 +349,7 @@ function createTerminal(provider) {
             slot = slots[key] = {
                 key: key, conversationId: conversation ? conversation.conversationId : null,
                 container: document.createElement('div'), term: null, fitAddon: null, ws: null, startButton: null,
+                lookedUpAt: null, location: null,
                 evicted: false, lastCols: 0, lastRows: 0, lastOutput: 0, shownAt: 0, status: STATUS_DISCONNECTED,
             };
             slot.container.style.cssText = 'height:100%;display:none;';
@@ -362,6 +365,7 @@ function createTerminal(provider) {
             slot.container.style.display = 'block';
             statusDot.style.background = slot.status;
             if (threaded && !slot.term && !slot.startButton) renderPlaceholder(slot);
+            if (threaded && !slot.term) lookUpSession(slot);
             fitTerminal();
             refreshCloseButton();
         }
@@ -369,25 +373,61 @@ function createTerminal(provider) {
         return slot;
     }
 
-    function placeholderText(slot, stored) {
+    function validLocation(location) {
+        function hostList(value) {
+            return Array.isArray(value) && value.every(function(host) { return typeof host === 'string' && host.length > 0; });
+        }
+        return Boolean(location) && typeof location.here === 'boolean' && hostList(location.elsewhere) && hostList(location.unreachable);
+    }
+
+    function lookUpSession(slot) {
+        if (!slot.conversationId || (slot.lookedUpAt !== null && Date.now() - slot.lookedUpAt < SESSION_LOOKUP_MS)) return;
+        var lookedUpAt = slot.lookedUpAt = Date.now();
+        var socket;
+        try { socket = new WebSocket(SESSION_LOOKUP_HOST); }
+        catch (ex) { return; }
+        socket.onopen = function() {
+            socket.send(JSON.stringify({provider: provider, conversation: slot.conversationId}));
+        };
+        socket.onmessage = function(event) {
+            var location;
+            try { location = JSON.parse(event.data); }
+            catch (ex) { return; }
+            if (slot.lookedUpAt !== lookedUpAt || !validLocation(location)) return;
+            slot.location = location;
+            if (!slot.startButton) return;
+            var focused = document.activeElement === slot.startButton;
+            renderPlaceholder(slot);
+            if (focused) slot.startButton.focus();
+        };
+    }
+
+    function placeholderText(slot, here, elsewhere) {
         if (!slot.conversationId) return 'No Teams conversation is displayed';
         if (slot.evicted) return 'The ' + label + ' session of this thread was closed to limit memory use';
-        return stored ? 'The ' + label + ' session of this thread is not running' : 'No ' + label + ' session for this thread on this machine';
+        if (here) return 'The ' + label + ' session of this thread is not running';
+        if (elsewhere.length) return 'The ' + label + ' session of this thread is on ' + elsewhere.join(', ');
+        var everywhere = slot.location && !slot.location.unreachable.length;
+        return 'No ' + label + ' session for this thread' + (everywhere ? '' : ' on this machine');
     }
 
     function renderPlaceholder(slot) {
         slot.container.textContent = '';
-        var stored = startedHere(storageKey, slot.key);
+        var here = startedHere(storageKey, slot.key) || Boolean(slot.location && slot.location.here);
+        var elsewhere = !here && slot.location ? slot.location.elsewhere : [];
+        var stored = here || elsewhere.length > 0;
         var box = document.createElement('div');
         box.style.cssText =
             'height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;' +
             'background:#1e1e2e;color:#cdd6f4;font-size:13px;font-family:"Cascadia Code","Fira Code",Consolas,monospace;';
         var text = document.createElement('div');
-        text.textContent = placeholderText(slot, stored);
+        text.textContent = placeholderText(slot, here, elsewhere);
         var start = document.createElement('button');
         start.type = 'button';
         start.textContent = stored ? 'Resume' : 'Start';
-        start.title = start.textContent + ' the ' + label + ' session of ' + (slot.conversationId ? 'this thread' : 'this window');
+        start.title = elsewhere.length
+            ? 'Continue here the ' + label + ' session of this thread from ' + elsewhere.join(', ')
+            : start.textContent + ' the ' + label + ' session of ' + (slot.conversationId ? 'this thread' : 'this window');
         start.style.cssText =
             'background:#2d2b55;border:1px solid #6c5ce7;color:#e2e0f0;cursor:pointer;border-radius:3px;padding:4px 14px;font:inherit;';
         start.onclick = function(e) {

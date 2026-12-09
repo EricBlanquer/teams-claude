@@ -210,6 +210,37 @@ class ThreadSessionTest(unittest.TestCase):
         self.assertEqual(launched["arguments"], ["--session-id", self.stored("claude")])
         self.assertNotIn("pwned", json.dumps(launched))
 
+    def locate(self, **environment):
+        with mock.patch.dict(os.environ, {**self.environment, **environment}):
+            return thread_session.locate_session("claude", CONVERSATION, self.home, "iop")
+
+    def test_locate_reports_the_machines_keeping_a_session_of_the_thread_without_opening_it(self):
+        self.assertEqual(self.locate(), {"here": False, "elsewhere": [], "unreachable": []})
+        self.store(self.remote_home, "claude", REMOTE_ID)
+        self.assertEqual(self.locate(), {"here": False, "elsewhere": ["eric"], "unreachable": []})
+        self.store(self.home, "claude", LOCAL_ID)
+        self.assertEqual(self.locate(), {"here": True, "elsewhere": ["eric"], "unreachable": []})
+        self.assertEqual(self.calls(self.conv_log), [])
+        self.assertEqual(self.stored("claude"), LOCAL_ID)
+        self.assertEqual(self.stored("claude", self.remote_home), REMOTE_ID)
+
+    def test_locate_reports_an_unreachable_machine_and_skips_it_for_a_while(self):
+        self.assertEqual(self.locate(FAKE_SSH_DOWN='["eric"]'), {"here": False, "elsewhere": [], "unreachable": ["eric"]})
+        self.assertEqual(self.locate(), {"here": False, "elsewhere": [], "unreachable": ["eric"]})
+        self.assertEqual(len(self.calls(self.ssh_log)), 1)
+
+    def test_the_locate_command_prints_json_and_needs_a_conversation(self):
+        self.store(self.remote_home, "codex", REMOTE_ID)
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {**self.environment, "HOME": str(self.home)}), \
+                mock.patch.object(thread_session, "machine_name", return_value="iop"), \
+                mock.patch.object(thread_session.os, "execve", side_effect=AssertionError("no session is opened")), \
+                contextlib.redirect_stdout(output):
+            thread_session.main(["codex", "--conversation=" + CONVERSATION, "--locate"])
+        self.assertEqual(json.loads(output.getvalue()), {"here": False, "elsewhere": ["eric"], "unreachable": []})
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            thread_session.main(["codex", "--locate"])
+
 
 if __name__ == "__main__":
     unittest.main()
