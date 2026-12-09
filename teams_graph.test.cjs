@@ -24,6 +24,8 @@ const VOID_TAGS = new Set(['br', 'hr']);
 const AUTHOR_ID = '788131fa-e0d9-401b-b065-d221204dcd05';
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const ELEMENT_NODE = 1;
+const VIEWPORT_WIDTH = 1920;
+const VIEWPORT_HEIGHT = 1016;
 
 class FakeText {
     constructor(data) {
@@ -111,8 +113,12 @@ class FakeElement {
 
     matches(selector) {
         if (selector === '*') return true;
-        const attribute = /^\[([\w-]+)(?:="([^"]*)")?\]$/.exec(selector);
-        if (attribute) return attribute[2] === undefined ? this.hasAttribute(attribute[1]) : this.getAttribute(attribute[1]) === attribute[2];
+        const attribute = /^\[([\w-]+)(?:(\^?)="([^"]*)")?\]$/.exec(selector);
+        if (attribute) {
+            const value = attribute[1] === 'id' ? this.id ?? null : this.getAttribute(attribute[1]);
+            if (attribute[3] === undefined) return value !== null;
+            return attribute[2] ? String(value).startsWith(attribute[3]) : value === attribute[3];
+        }
         if (selector.startsWith('.')) return String(this.className || '').split(' ').includes(selector.slice(1));
         return this.localName === selector;
     }
@@ -129,6 +135,16 @@ class FakeElement {
         let node = this;
         while (node && !node.matches(selector)) node = node.parent;
         return node;
+    }
+
+    contains(other) {
+        let node = other;
+        while (node && node !== this) node = node.parent;
+        return node === this;
+    }
+
+    getBoundingClientRect() {
+        return this.rect;
     }
 
     get previousElementSibling() {
@@ -151,6 +167,11 @@ class FakeElement {
             node.parent = this;
             this.children.push(node);
         });
+    }
+
+    replaceWith(node) {
+        this.before(node);
+        this.remove();
     }
 
     remove() {
@@ -322,7 +343,7 @@ class FakeMutationObserver {
 
 function environment({
     credentials = VALID_TOKENS, regions = [CHAT_SERVICE], conversations = DEFAULT_CONVERSATIONS, graph = {}, routes = {},
-    elements = [], title = null, documentTitle = 'Chat | Teams', clipboardError = null, storage = [], cookie = '',
+    elements = [], title = null, documentTitle = 'Chat | Teams', clipboardError = null, storage = [], cookie = '', themeVariables = {},
 } = {}) {
     const entries = [
         ...credentials.map((credential, index) => [`credential-${index}`, JSON.stringify(credential)]),
@@ -351,6 +372,8 @@ function environment({
         ...routes,
     };
     const window = {
+        innerWidth: VIEWPORT_WIDTH,
+        innerHeight: VIEWPORT_HEIGHT,
         addEventListener: (type, listener, capture) => listeners.push({type, listener, capture}),
         removeEventListener: (type, listener, capture) => removed.push({type, listener, capture}),
     };
@@ -387,6 +410,9 @@ function environment({
             }
         },
         Node: {ELEMENT_NODE},
+        getComputedStyle: element => ({
+            getPropertyValue: name => (element.className.split(' ').includes('fui-FluentProvider') ? themeVariables[name] ?? '' : ''),
+        }),
         KeyboardEvent: class {
             constructor(type, init) {
                 Object.assign(this, {type}, init);
@@ -428,7 +454,8 @@ function environment({
         frame: () => dialog().descendants().find(node => node.tagName === 'IFRAME'),
         texts: () => dialog().descendants().filter(node => node.tagName === 'P' && !node.hidden).map(node => node.textContent),
         expire: () => timers.filter(Boolean).forEach(timer => timer.callback()),
-        press: event => listeners.forEach(entry => entry.listener({key: 'Enter', ...event})),
+        press: event => listeners.filter(entry => entry.type === 'keydown').forEach(entry => entry.listener({key: 'Enter', ...event})),
+        fire: (type, event) => listeners.filter(entry => entry.type === type).forEach(entry => entry.listener(event)),
         setDisplayed: (newElements, newTitle) => {
             elements = newElements;
             title = newTitle;
@@ -750,16 +777,15 @@ test('reports a request submitted while no conversation was displayed', async ()
 
 test('replaces the previous capture listener on every evaluation', async () => {
     const env = environment();
-    assert.deepEqual(env.listeners.map(entry => [entry.type, entry.capture]), [['keydown', true]]);
+    const prompt = env.listeners.filter(entry => entry.listener === env.window.__teamsAssistantPromptHandler);
+    assert.deepEqual(prompt.map(entry => [entry.type, entry.capture]), [['keydown', true]]);
     assert.deepEqual(env.removed, []);
-    const previous = env.listeners[0].listener;
     vm.runInContext(source, vm.createContext(Object.assign(Object.create(null), {
         window: env.window, document: env.document, localStorage: {length: 0}, Date, MutationObserver: FakeMutationObserver,
     })));
-    assert.equal(env.removed.length, 1);
-    assert.equal(env.removed[0].listener, previous);
-    assert.equal(env.listeners.length, 2);
-    assert.equal(env.window.__teamsAssistantPromptHandler, env.listeners[1].listener);
+    assert.equal(env.removed.filter(entry => entry.listener === prompt[0].listener).length, 1);
+    assert.deepEqual(env.listeners.filter(entry => entry.listener === env.window.__teamsAssistantPromptHandler).map(entry => entry.type), ['keydown']);
+    assert.notEqual(env.window.__teamsAssistantPromptHandler, prompt[0].listener);
 });
 
 const MESSAGE_ID = '1795016344300';
@@ -954,6 +980,293 @@ test('replaces the previous message link observer and equips open menus on every
     assert.equal(previous.disconnected, true);
     assert.equal(env.window.__teamsAssistantMessageLinkObserver, observers[0]);
     assert.deepEqual(menuTids(menu), [COPY_LINK_TID, LINK_TID, SAVE_TID]);
+});
+
+const TOOLTIP_ID = 'teams-assistant-message-tooltip';
+const DARK_THEME = {
+    '--colorNeutralBackground1': '#292929', '--colorNeutralForeground1': '#ffffff', '--colorNeutralForeground3': '#adadad',
+    '--colorNeutralBackground3': '#1f1f1f', '--colorNeutralStroke1': '#666666', '--colorBrandForeground1': '#7f85f5',
+    '--shadow16': '0 8px 16px rgba(0,0,0,0.28)', '--borderRadiusMedium': '4px', '--fontFamilyBase': '"Segoe UI", sans-serif',
+};
+const FULL_HTML = '<p>Depuis ton commit <code>262c979</code>, les jobs échouent.</p><p>Suite du message</p>';
+const COMPOSE_TIME = '2026-12-09T16:05:07.353Z';
+
+function lastUserMessage(content = FULL_HTML, messagetype = 'RichText/Html') {
+    return {lastMessage: {id: '1796832307353', messagetype, content, imdisplayname: 'Maxime Milland', composetime: COMPOSE_TIME}};
+}
+
+function tooltipEnvironment({message = lastUserMessage(), routes = {}, themeVariables = DARK_THEME} = {}) {
+    return environment({conversations: [conversation(CHAT_ID, {}, message)], routes, themeVariables});
+}
+
+function chatRow(env, text = 'Depuis ton commit 262c979, les jobs\u2026', {overflow = false, conversationId = CHAT_ID} = {}) {
+    const provider = fakeElement(env, 'div', {}, 'fui-FluentProvider r1');
+    const row = fakeElement(env, 'div', {}, 'fui-TreeItemLayout ryb8khq');
+    row.rect = {left: 84, right: 452, top: 263, bottom: 315};
+    const title = fakeElement(env, 'span');
+    title.textContent = 'Maxime Milland';
+    const preview = fakeElement(env, 'div', {}, '___1k8kirz');
+    preview.id = `message-preview-chat-list-item_${conversationId}`;
+    preview.textContent = text;
+    Object.assign(preview, {scrollWidth: overflow ? 342 : 292, clientWidth: 292});
+    row.append(title, preview);
+    provider.append(row);
+    env.document.body.append(provider);
+    return {row, title, preview};
+}
+
+function tooltip(env) {
+    return env.document.getElementById(TOOLTIP_ID);
+}
+
+function pendingTimers(env, delay) {
+    return env.timers.filter(timer => timer && timer.delay === delay);
+}
+
+async function settle() {
+    for (let tick = 0; tick < 20; tick++) await new Promise(resolve => setImmediate(resolve));
+}
+
+async function hover(env, target) {
+    env.fire('mouseover', {target});
+    const show = pendingTimers(env, 400).at(-1);
+    env.timers[env.timers.indexOf(show)] = null;
+    show.callback();
+    await settle();
+    return tooltip(env);
+}
+
+function loadFrame(env, shown, scrollHeight = 900, images = []) {
+    const frame = shown.descendants().find(node => node.tagName === 'IFRAME');
+    frame.contentDocument = {URL: frame.src, documentElement: {scrollHeight}, images, createTextNode: text => new FakeText(text)};
+    Object.assign(shown, {offsetWidth: 440, offsetHeight: 650});
+    frame.dispatch('load');
+    return frame;
+}
+
+function leave(env, target) {
+    env.fire('mouseover', {target});
+    pendingTimers(env, 200).forEach(timer => {
+        env.timers[env.timers.indexOf(timer)] = null;
+        timer.callback();
+    });
+}
+
+function chatReads(env) {
+    return env.requests.filter(request => request.url.startsWith(conversationUrl(CHAT_ID)));
+}
+
+test('shows the full last message of a truncated chat list preview beside its row, in the Teams theme', async () => {
+    const env = tooltipEnvironment();
+    const {row, preview} = chatRow(env);
+    env.fire('mouseover', {target: preview});
+    assert.equal(pendingTimers(env, 400).length, 1);
+    assert.deepEqual(env.requests, []);
+    const shown = await hover(env, preview);
+    assert.deepEqual(chatReads(env).map(request => [request.method, request.url, request.headers.Authorization]), [
+        ['GET', `${conversationUrl(CHAT_ID)}?view=msnp24Equivalent`, 'Bearer chat-token'],
+    ]);
+    assert.equal(shown.getAttribute('role'), 'tooltip');
+    assert.match(shown.style.cssText, /^position:fixed;.*width:440px;.*visibility:hidden;background:#292929;color:#ffffff;border:1px solid #666666;/);
+    const time = new Date(COMPOSE_TIME).toLocaleString(undefined, {dateStyle: 'short', timeStyle: 'short'});
+    assert.equal(shown.children[0].textContent, `Maxime Milland \u00B7 ${time}`);
+    assert.match(shown.children[0].style.cssText, /color:#adadad;/);
+    const frame = shown.children[1];
+    assert.equal(frame.getAttribute('sandbox'), 'allow-same-origin');
+    assert.equal(frame.getAttribute('tabindex'), '-1');
+    assert.equal(frame.title, 'Message complet');
+    assert.equal(frame.src, `blob:preview-${env.blobs.length}`);
+    const page = env.blobs.at(-1).content;
+    assert.match(page, /content="default-src 'none'; style-src 'unsafe-inline'; img-src https:\/\/statics\.teams\.cdn\.office\.net https:\/\/teams\.public\.onecdn\.static\.microsoft">/);
+    assert.match(page, /body\{min-height:0;padding:0;background:#292929;color:#ffffff;font-family:"Segoe UI", sans-serif\}/);
+    assert.match(page, /pre,codeblock\{background:#1f1f1f\}.*a,span\[itemtype\$="\/Mention"\]\{color:#7f85f5\}a\{pointer-events:none\}/);
+    assert.ok(page.endsWith(`<body>${FULL_HTML}</body></html>`));
+    loadFrame(env, shown);
+    assert.equal(frame.style.height, `${Math.floor(VIEWPORT_HEIGHT * 0.6)}px`);
+    assert.deepEqual([shown.style.left, shown.style.top, shown.style.visibility], ['460px', '263px', 'visible']);
+    row.rect = {left: 84, right: 1600, top: 600, bottom: 652};
+    loadFrame(env, shown, 120);
+    assert.deepEqual([frame.style.height, shown.style.left, shown.style.top], ['120px', `${VIEWPORT_WIDTH - 440 - 8}px`, `${VIEWPORT_HEIGHT - 650 - 8}px`]);
+});
+
+test('renders a plain text message with its line breaks and falls back to the light theme without Teams colors', async () => {
+    const env = tooltipEnvironment({message: lastUserMessage('a < b\nsecond line', 'Text'), themeVariables: {'--colorNeutralBackground1': '#292929'}});
+    const shown = await hover(env, chatRow(env).preview);
+    const page = env.blobs.at(-1).content;
+    assert.ok(page.endsWith('<body>a &lt; b<br>second line</body></html>'));
+    assert.match(page, /body\{min-height:0;padding:0;background:#ffffff;color:#242424;/);
+    assert.match(shown.style.cssText, /background:#ffffff;color:#242424;/);
+});
+
+test('writes the images that did not load as their text: emojis as they are, other images between brackets', async () => {
+    const env = tooltipEnvironment();
+    const shown = await hover(env, chatRow(env).preview);
+    const paragraph = fakeElement(env, 'p');
+    const image = (attributes, naturalWidth) => Object.assign(fakeElement(env, 'img', attributes), {naturalWidth});
+    const images = [
+        image({alt: '\u{1F602}', itemtype: 'http://schema.skype.com/Emoji'}, 0),
+        image({alt: '\u{1F609}', itemtype: 'http://schema.skype.com/Emoji'}, 20),
+        image({alt: 'image', itemtype: 'http://schema.skype.com/AMSImage'}, 0),
+        image({}, 0),
+    ];
+    paragraph.append(new FakeText('Vu '), ...images);
+    loadFrame(env, shown, 40, images.slice());
+    assert.equal(paragraph.innerHTML, 'Vu \u{1F602}<img alt="\u{1F609}" itemtype="http://schema.skype.com/Emoji"></img>[image][image]');
+});
+
+test('shows nothing for an untruncated preview or a last message that is not a user text', async () => {
+    const env = tooltipEnvironment({message: lastUserMessage('<URIObject/>', 'RichText/UriObject')});
+    env.fire('mouseover', {target: chatRow(env, 'Vous : ok').preview});
+    assert.deepEqual(pendingTimers(env, 400), []);
+    assert.equal(await hover(env, chatRow(env, 'Lien partagé', {overflow: true}).preview), null);
+    assert.equal(chatReads(env).length, 1);
+    const deleted = tooltipEnvironment({message: lastUserMessage('')});
+    assert.equal(await hover(deleted, chatRow(deleted).preview), null);
+    const outside = fakeElement(env, 'div', {}, 'fui-TreeItemLayout');
+    env.document.body.append(outside);
+    env.fire('mouseover', {target: outside});
+    env.fire('mouseover', {target: {}});
+    env.fire('mouseover', {target: null});
+    assert.deepEqual(pendingTimers(env, 400), []);
+});
+
+test('keeps the tooltip while the pointer is on its row or on the tooltip, and hides it once the pointer has left', async () => {
+    const env = tooltipEnvironment();
+    const {row, title, preview} = chatRow(env);
+    const shown = await hover(env, preview);
+    const frame = loadFrame(env, shown);
+    const elsewhere = fakeElement(env, 'div');
+    env.document.body.append(elsewhere);
+    env.fire('mouseover', {target: elsewhere});
+    assert.equal(pendingTimers(env, 200).length, 1);
+    env.fire('mouseover', {target: frame});
+    assert.deepEqual(pendingTimers(env, 200), []);
+    env.fire('mouseover', {target: elsewhere});
+    env.fire('mouseover', {target: title});
+    assert.deepEqual(pendingTimers(env, 200), []);
+    assert.deepEqual(pendingTimers(env, 400), []);
+    env.fire('mouseout', {target: title, relatedTarget: elsewhere});
+    assert.deepEqual(pendingTimers(env, 200), []);
+    env.fire('mouseout', {target: title, relatedTarget: null});
+    assert.equal(pendingTimers(env, 200).length, 1);
+    leave(env, elsewhere);
+    assert.equal(tooltip(env), null);
+    assert.deepEqual(env.revoked, [frame.src]);
+    assert.equal(row.isConnected, true);
+});
+
+test('replaces the tooltip at once when the pointer moves to another truncated row', async () => {
+    const env = tooltipEnvironment();
+    const first = chatRow(env);
+    await hover(env, first.preview);
+    const other = chatRow(env, 'Autre message\u2026', {conversationId: CHANNEL_ID});
+    env.fire('mouseover', {target: other.preview});
+    assert.equal(tooltip(env), null);
+    assert.equal(pendingTimers(env, 400).length, 1);
+    env.fire('mouseover', {target: first.title});
+    assert.equal(pendingTimers(env, 400).length, 1);
+    env.fire('mouseover', {target: first.preview});
+    assert.equal(pendingTimers(env, 400).length, 1);
+    await hover(env, first.preview);
+    assert.equal(tooltip(env).parent, env.document.body);
+    assert.equal(chatReads(env).length, 1);
+});
+
+test('reads the last message again only when the preview changes, and retries after a failure', async () => {
+    let failing = true;
+    const env = tooltipEnvironment({routes: {
+        [`GET ${conversationUrl(CHAT_ID)}`]: () => (failing
+            ? jsonResponse(503, {message: 'Service unavailable'})
+            : jsonResponse(200, conversation(CHAT_ID, {}, lastUserMessage()))),
+    }});
+    const {preview} = chatRow(env);
+    const elsewhere = fakeElement(env, 'div');
+    env.document.body.append(elsewhere);
+    const failed = await hover(env, preview);
+    assert.match(failed.children[0].textContent, /^Message complet indisponible\u00A0: Teams chat service GET .* failed with HTTP 503: Service unavailable$/);
+    assert.equal(failed.style.visibility, 'visible');
+    leave(env, elsewhere);
+    failing = false;
+    await hover(env, preview);
+    leave(env, elsewhere);
+    await hover(env, preview);
+    assert.equal(chatReads(env).length, 2);
+    leave(env, elsewhere);
+    preview.textContent = 'Nouveau message un peu trop long\u2026';
+    await hover(env, preview);
+    assert.equal(chatReads(env).length, 3);
+});
+
+test('hides the tooltip on a click, Escape or a scroll of its list, and keeps it hidden until the pointer leaves the row', async () => {
+    const env = tooltipEnvironment();
+    const {row, title, preview} = chatRow(env);
+    const elsewhere = fakeElement(env, 'div');
+    env.document.body.append(elsewhere);
+    const shown = await hover(env, preview);
+    env.fire('mousedown', {target: shown});
+    assert.equal(tooltip(env), shown);
+    env.fire('mousedown', {target: title});
+    assert.equal(tooltip(env), null);
+    env.fire('mouseover', {target: preview});
+    assert.deepEqual(pendingTimers(env, 400), []);
+    env.fire('mouseover', {target: elsewhere});
+    await hover(env, preview);
+    env.fire('keydown', {key: 'Enter'});
+    assert.notEqual(tooltip(env), null);
+    env.fire('keydown', {key: 'Escape'});
+    assert.equal(tooltip(env), null);
+    env.fire('mouseover', {target: title});
+    assert.deepEqual(pendingTimers(env, 400), []);
+    env.fire('mouseover', {target: elsewhere});
+    await hover(env, preview);
+    env.fire('scroll', {target: elsewhere});
+    assert.notEqual(tooltip(env), null);
+    env.fire('scroll', {target: row.parent});
+    assert.equal(tooltip(env), null);
+    env.fire('mouseover', {target: title});
+    assert.equal(pendingTimers(env, 400).length, 1);
+    env.fire('scroll', {target: env.document.body});
+    assert.deepEqual(pendingTimers(env, 400), []);
+});
+
+test('drops a pending tooltip whose row left the list or the pointer before the message arrived', async () => {
+    const env = tooltipEnvironment();
+    const {row, preview} = chatRow(env);
+    env.fire('mouseover', {target: preview});
+    const show = pendingTimers(env, 400)[0];
+    row.parent.remove();
+    show.callback();
+    await settle();
+    assert.equal(tooltip(env), null);
+    const other = chatRow(env);
+    env.fire('mouseover', {target: other.preview});
+    const late = pendingTimers(env, 400).at(-1);
+    late.callback();
+    env.fire('mouseout', {target: other.preview, relatedTarget: null});
+    await settle();
+    assert.equal(tooltip(env), null);
+});
+
+test('replaces the tooltip listeners on every evaluation and keeps the tooltip shown', async () => {
+    const env = tooltipEnvironment();
+    const {preview} = chatRow(env);
+    const shown = await hover(env, preview);
+    const state = env.window.__teamsAssistantMessageTooltip;
+    const previous = Object.values(state.handlers);
+    assert.deepEqual(Object.keys(state.handlers), ['mouseover', 'mouseout', 'mousedown', 'keydown', 'scroll']);
+    assert.deepEqual(previous.map(handler => env.listeners.find(entry => entry.listener === handler).capture), [true, true, true, true, true]);
+    const timers = [];
+    vm.runInContext(source, vm.createContext(Object.assign(Object.create(null), {
+        window: env.window, document: env.document, localStorage: {length: 0}, Date, Node: {ELEMENT_NODE}, MutationObserver: FakeMutationObserver,
+        setTimeout: (callback, delay) => timers.push(delay), clearTimeout: () => {},
+    })));
+    assert.deepEqual(previous.map(handler => env.removed.filter(entry => entry.listener === handler).length), [1, 1, 1, 1, 1]);
+    assert.equal(env.window.__teamsAssistantMessageTooltip, state);
+    assert.notDeepEqual(Object.values(state.handlers), previous);
+    assert.equal(tooltip(env), shown);
+    env.fire('mouseover', {target: preview});
+    assert.equal(tooltip(env), shown);
+    assert.deepEqual(timers, []);
 });
 
 function member(userId, displayName, tenantId = 'tenant-id') {

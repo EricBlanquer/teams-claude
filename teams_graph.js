@@ -70,6 +70,42 @@
     var LINK_ICON_PATH = 'M8.5 6.5H6a3.5 3.5 0 0 0 0 7h2.5M11.5 6.5H14a3.5 3.5 0 0 1 0 7h-2.5M7 10h6';
     var COPIED_ICON_PATH = 'M4.5 10.5l3.5 3.5 7.5-8';
     var FAILED_ICON_PATH = 'M6 6l8 8M14 6l-8 8';
+    var CHAT_LIST_ROW_SELECTOR = '.fui-TreeItemLayout';
+    var CHAT_LIST_PREVIEW_PREFIX = 'message-preview-chat-list-item_';
+    var CHAT_LIST_PREVIEW_SELECTOR = '[id^="' + CHAT_LIST_PREVIEW_PREFIX + '"]';
+    var THEME_PROVIDER_SELECTOR = '.fui-FluentProvider';
+    var TRUNCATION_MARK = '\u2026';
+    var FULL_MESSAGE_TYPES = ['Text', 'RichText', 'RichText/Html'];
+    var MESSAGE_TOOLTIP_ID = 'teams-assistant-message-tooltip';
+    var MESSAGE_TOOLTIP_STATE = '__teamsAssistantMessageTooltip';
+    var MESSAGE_TOOLTIP_TITLE = 'Message complet';
+    var MESSAGE_TOOLTIP_FAILED = 'Message complet indisponible\u00A0: ';
+    var MESSAGE_TOOLTIP_SEPARATOR = ' \u00B7 ';
+    var MESSAGE_TOOLTIP_SHOW_DELAY_MS = 400;
+    var MESSAGE_TOOLTIP_HIDE_DELAY_MS = 200;
+    var MESSAGE_TOOLTIP_CACHE_SIZE = 100;
+    var MESSAGE_TOOLTIP_WIDTH_PX = 440;
+    var MESSAGE_TOOLTIP_GAP_PX = 8;
+    var MESSAGE_TOOLTIP_HEIGHT_SHARE = 0.6;
+    var MESSAGE_TOOLTIP_CLOSE_KEY = 'Escape';
+    var MESSAGE_TOOLTIP_TIME_FORMAT = {dateStyle: 'short', timeStyle: 'short'};
+    var MESSAGE_TOOLTIP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; " +
+        'img-src https://statics.teams.cdn.office.net https://teams.public.onecdn.static.microsoft';
+    var MESSAGE_TOOLTIP_IMAGE = 'image';
+    var EMOJI_ITEM_TYPE = /\/Emoji$/;
+    var MENTION_SELECTOR = 'span[itemtype$="/Mention"]';
+    var UNSAFE_THEME_VALUE = /[<>{};]/;
+    var TOOLTIP_THEME = {
+        background: ['--colorNeutralBackground1', '#ffffff'],
+        foreground: ['--colorNeutralForeground1', '#242424'],
+        secondary: ['--colorNeutralForeground3', '#616161'],
+        code: ['--colorNeutralBackground3', '#f5f5f5'],
+        stroke: ['--colorNeutralStroke1', '#d1d1d1'],
+        brand: ['--colorBrandForeground1', '#5b5fc7'],
+        shadow: ['--shadow16', '0 0 2px rgba(0,0,0,0.12), 0 8px 16px rgba(0,0,0,0.14)'],
+        radius: ['--borderRadiusMedium', '4px'],
+        font: ['--fontFamilyBase', '"Segoe UI",system-ui,sans-serif'],
+    };
     var SELF_CHAT_ID = '48:notes';
     var MISSING_USER_STATUSES = [403, 404];
     var NAME_BOUNDARY = '(?![\\p{L}\\p{N}])';
@@ -813,9 +849,9 @@
         return node;
     }
 
-    function previewDocument(html) {
-        return '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + PREVIEW_POLICY + '">' +
-            '<style>' + PREVIEW_STYLES + '</style></head><body ' + EDITABLE_ATTRIBUTE + '="true">' + html + '</body></html>';
+    function previewDocument(html, policy, styles, bodyAttributes) {
+        return '<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + policy + '">' +
+            '<style>' + PREVIEW_STYLES + styles + '</style></head><body' + bodyAttributes + '>' + html + '</body></html>';
     }
 
     function styleDeclarations(style) {
@@ -923,7 +959,9 @@
             preview.setAttribute('sandbox', 'allow-same-origin');
             preview.setAttribute('tabindex', '-1');
             preview.title = 'Message à envoyer, modifiable';
-            var previewUrl = URL.createObjectURL(new Blob([previewDocument(prepared.payload.body.content)], {type: 'text/html'}));
+            var previewUrl = URL.createObjectURL(new Blob([
+                previewDocument(prepared.payload.body.content, PREVIEW_POLICY, '', ' ' + EDITABLE_ATTRIBUTE + '="true"'),
+            ], {type: 'text/html'}));
             var error = pageElement('p', ERROR_STYLES);
             error.id = CONFIRMATION_ERROR_ID;
             error.setAttribute('role', 'alert');
@@ -1211,9 +1249,235 @@
         addMessageLinkItems(document.body);
     }
 
+    function chatListEntry(target) {
+        var row = target && typeof target.closest === 'function' ? target.closest(CHAT_LIST_ROW_SELECTOR) : null;
+        var preview = row ? row.querySelector(CHAT_LIST_PREVIEW_SELECTOR) : null;
+        return preview ? {row: row, preview: preview, conversationId: preview.id.slice(CHAT_LIST_PREVIEW_PREFIX.length)} : null;
+    }
+
+    function isTruncated(preview) {
+        return preview.textContent.trim().endsWith(TRUNCATION_MARK) || preview.scrollWidth > preview.clientWidth;
+    }
+
+    async function fetchLastMessage(conversationId) {
+        var clients = {chat: await accessToken(CHAT_SERVICE_RESOURCE), chatService: chatServiceUrl()};
+        var conversation = await chatServiceRequest(clients, conversationPath(conversationId) + '?view=' + CONVERSATION_VIEW);
+        var message = conversation.lastMessage || {};
+        if (FULL_MESSAGE_TYPES.indexOf(message.messagetype) === -1 || !message.content) return null;
+        return {
+            author: cleanName(message.imdisplayname || message.fromDisplayNameInToken) || null,
+            time: isoTime(message.composetime) || isoTime(message.originalarrivaltime),
+            html: message.messagetype === PLAIN_TEXT_MESSAGE_TYPE ? escapeHtml(message.content).replace(/\n/g, '<br>') : message.content,
+        };
+    }
+
+    function lastMessage(state, entry) {
+        var previewText = entry.preview.textContent;
+        var cached = state.cache.get(entry.conversationId);
+        if (cached && cached.previewText === previewText) return cached.message;
+        cached = {previewText: previewText, message: fetchLastMessage(entry.conversationId)};
+        state.cache.delete(entry.conversationId);
+        state.cache.set(entry.conversationId, cached);
+        if (state.cache.size > MESSAGE_TOOLTIP_CACHE_SIZE) state.cache.delete(state.cache.keys().next().value);
+        cached.message.catch(function() {
+            if (state.cache.get(entry.conversationId) === cached) state.cache.delete(entry.conversationId);
+        });
+        return cached.message;
+    }
+
+    function tooltipTheme(row) {
+        var provider = row.closest(THEME_PROVIDER_SELECTOR);
+        var style = provider ? getComputedStyle(provider) : null;
+        var names = Object.keys(TOOLTIP_THEME);
+        var values = names.map(function(name) {
+            var value = style ? style.getPropertyValue(TOOLTIP_THEME[name][0]).trim() : '';
+            return UNSAFE_THEME_VALUE.test(value) ? '' : value;
+        });
+        var complete = values.every(Boolean);
+        var theme = {};
+        names.forEach(function(name, index) { theme[name] = complete ? values[index] : TOOLTIP_THEME[name][1]; });
+        return theme;
+    }
+
+    function tooltipStyles(theme) {
+        return 'position:fixed;z-index:2147483646;box-sizing:border-box;width:' + MESSAGE_TOOLTIP_WIDTH_PX + 'px;' +
+            'max-width:calc(100vw - ' + 2 * MESSAGE_TOOLTIP_GAP_PX + 'px);padding:8px 12px;visibility:hidden;' +
+            'background:' + theme.background + ';color:' + theme.foreground + ';border:1px solid ' + theme.stroke + ';' +
+            'border-radius:' + theme.radius + ';box-shadow:' + theme.shadow + ';font-family:' + theme.font + ';font-size:12px;';
+    }
+
+    function tooltipFrameStyles(theme) {
+        return 'html{height:auto;scrollbar-color:' + theme.stroke + ' ' + theme.background + '}' +
+            'body{min-height:0;padding:0;background:' + theme.background + ';color:' + theme.foreground + ';font-family:' + theme.font + '}' +
+            'pre,codeblock{background:' + theme.code + '}td,th{border-color:' + theme.stroke + '}' +
+            'blockquote{border-left-color:' + theme.stroke + '}a,' + MENTION_SELECTOR + '{color:' + theme.brand + '}' +
+            'a{pointer-events:none}' + MENTION_SELECTOR + '{font-weight:600}img{max-width:100%;height:auto}';
+    }
+
+    function tooltipHeader(message) {
+        var time = message.time ? new Date(message.time).toLocaleString(undefined, MESSAGE_TOOLTIP_TIME_FORMAT) : null;
+        return [message.author, time].filter(Boolean).join(MESSAGE_TOOLTIP_SEPARATOR);
+    }
+
+    function replaceMissingImages(content) {
+        Array.from(content.images).forEach(function(image) {
+            if (image.naturalWidth) return;
+            var alt = image.getAttribute('alt') || MESSAGE_TOOLTIP_IMAGE;
+            image.replaceWith(content.createTextNode(EMOJI_ITEM_TYPE.test(image.getAttribute('itemtype') || '') ? alt : '[' + alt + ']'));
+        });
+    }
+
+    function revealMessageTooltip(tooltip, row) {
+        var rect = row.getBoundingClientRect();
+        var gap = MESSAGE_TOOLTIP_GAP_PX;
+        tooltip.style.left = Math.max(gap, Math.min(rect.right + gap, window.innerWidth - tooltip.offsetWidth - gap)) + 'px';
+        tooltip.style.top = Math.max(gap, Math.min(rect.top, window.innerHeight - tooltip.offsetHeight - gap)) + 'px';
+        tooltip.style.visibility = 'visible';
+    }
+
+    function renderMessageTooltip(state, entry, message) {
+        var theme = tooltipTheme(entry.row);
+        var tooltip = pageElement('div', tooltipStyles(theme));
+        tooltip.id = MESSAGE_TOOLTIP_ID;
+        tooltip.setAttribute('role', 'tooltip');
+        state.tooltip = tooltip;
+        state.shown = entry;
+        document.body.append(tooltip);
+        if (message.error) {
+            tooltip.append(pageElement('p', 'margin:0;', MESSAGE_TOOLTIP_FAILED + message.error));
+            revealMessageTooltip(tooltip, entry.row);
+            return;
+        }
+        var header = tooltipHeader(message);
+        if (header) tooltip.append(pageElement('p', 'margin:0 0 6px;color:' + theme.secondary + ';', header));
+        var frame = pageElement('iframe', 'display:block;width:100%;height:0;border:0;background:' + theme.background + ';');
+        frame.setAttribute('sandbox', 'allow-same-origin');
+        frame.setAttribute('tabindex', '-1');
+        frame.title = MESSAGE_TOOLTIP_TITLE;
+        var url = state.url = URL.createObjectURL(new Blob([
+            previewDocument(message.html, MESSAGE_TOOLTIP_POLICY, tooltipFrameStyles(theme), ''),
+        ], {type: 'text/html'}));
+        frame.addEventListener('load', function() {
+            var content = frameDocument(frame, url);
+            if (!content || state.tooltip !== tooltip) return;
+            replaceMissingImages(content);
+            frame.style.height = Math.min(content.documentElement.scrollHeight, Math.floor(window.innerHeight * MESSAGE_TOOLTIP_HEIGHT_SHARE)) + 'px';
+            revealMessageTooltip(tooltip, entry.row);
+        });
+        frame.src = url;
+        tooltip.append(frame);
+    }
+
+    function hideMessageTooltip(state) {
+        clearTimeout(state.hideTimer);
+        if (state.tooltip) state.tooltip.remove();
+        if (state.url) URL.revokeObjectURL(state.url);
+        state.tooltip = state.shown = state.url = state.hideTimer = null;
+    }
+
+    function keepMessageTooltip(state) {
+        clearTimeout(state.hideTimer);
+        state.hideTimer = null;
+    }
+
+    function scheduleTooltipHide(state) {
+        if (state.tooltip && !state.hideTimer) {
+            state.hideTimer = setTimeout(function() { hideMessageTooltip(state); }, MESSAGE_TOOLTIP_HIDE_DELAY_MS);
+        }
+    }
+
+    function cancelPendingTooltip(state) {
+        clearTimeout(state.showTimer);
+        state.showTimer = state.pending = null;
+    }
+
+    function dismissMessageTooltip(state, row) {
+        state.dismissed = row;
+        cancelPendingTooltip(state);
+        hideMessageTooltip(state);
+    }
+
+    async function showMessageTooltip(state, entry) {
+        state.showTimer = null;
+        var message;
+        try {
+            message = await lastMessage(state, entry);
+        } catch (ex) {
+            message = {error: ex && ex.message ? ex.message : String(ex)};
+        }
+        if (state.pending !== entry) return;
+        state.pending = null;
+        if (message && entry.row.isConnected) renderMessageTooltip(state, entry, message);
+    }
+
+    function followPointer(state, event) {
+        if (state.tooltip && state.tooltip.contains(event.target)) {
+            keepMessageTooltip(state);
+            return;
+        }
+        var entry = chatListEntry(event.target);
+        if (entry && entry.row === state.dismissed) return;
+        state.dismissed = null;
+        if (entry && state.shown && entry.row === state.shown.row) {
+            cancelPendingTooltip(state);
+            keepMessageTooltip(state);
+            return;
+        }
+        if (entry && state.pending && entry.row === state.pending.row) return;
+        cancelPendingTooltip(state);
+        if (!entry || !isTruncated(entry.preview)) {
+            scheduleTooltipHide(state);
+            return;
+        }
+        hideMessageTooltip(state);
+        state.pending = entry;
+        state.showTimer = setTimeout(function() { showMessageTooltip(state, entry); }, MESSAGE_TOOLTIP_SHOW_DELAY_MS);
+    }
+
+    function leavePage(state, event) {
+        if (event.relatedTarget) return;
+        cancelPendingTooltip(state);
+        scheduleTooltipHide(state);
+    }
+
+    function pressPointer(state, event) {
+        if (state.tooltip && state.tooltip.contains(event.target)) return;
+        var entry = chatListEntry(event.target);
+        dismissMessageTooltip(state, entry ? entry.row : null);
+    }
+
+    function pressKey(state, event) {
+        if (event.key !== MESSAGE_TOOLTIP_CLOSE_KEY) return;
+        var entry = state.shown || state.pending;
+        dismissMessageTooltip(state, entry ? entry.row : null);
+    }
+
+    function scrollPage(state, event) {
+        var entry = state.shown || state.pending;
+        if (entry && event.target && typeof event.target.contains === 'function' && event.target.contains(entry.row)) {
+            cancelPendingTooltip(state);
+            hideMessageTooltip(state);
+        }
+    }
+
+    function installMessageTooltips() {
+        var state = window[MESSAGE_TOOLTIP_STATE] || {cache: new Map(), handlers: {}};
+        Object.keys(state.handlers).forEach(function(type) { window.removeEventListener(type, state.handlers[type], true); });
+        state.handlers = {
+            mouseover: function(event) { followPointer(state, event); },
+            mouseout: function(event) { leavePage(state, event); },
+            mousedown: function(event) { pressPointer(state, event); },
+            keydown: function(event) { pressKey(state, event); },
+            scroll: function(event) { scrollPage(state, event); },
+        };
+        Object.keys(state.handlers).forEach(function(type) { window.addEventListener(type, state.handlers[type], true); });
+        window[MESSAGE_TOOLTIP_STATE] = state;
+    }
+
     window[DISPLAYED_CONVERSATION] = displayedConversation;
     installPromptCapture();
     installMessageLinks();
+    installMessageTooltips();
 
     return async function teamsGraph(request) {
         try {
