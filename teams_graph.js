@@ -21,6 +21,10 @@
     };
     var TOKEN_EXPIRY_MARGIN_SECONDS = 120;
     var REGION_DISCOVERY_SUFFIX = '.Discover.DISCOVER-REGION-GTM';
+    var ENCRYPTION_COOKIE_PREFIX = 'msal.cache.encryption=';
+    var ENCRYPTION_IV_BYTES = 12;
+    var CACHE_KEY_SEPARATOR = '|';
+    var ENCRYPTED_CREDENTIAL_TYPES = ['accesstoken', 'accesstoken_with_authscheme', 'refreshtoken', 'idtoken'];
     var CONVERSATION_VIEW = 'msnp24Equivalent';
     var MESSAGE_VIEW = 'msnp24Equivalent|supportsMessageProperties';
     var CONVERSATION_PAGE_SIZE = 500;
@@ -134,10 +138,58 @@
         return entries;
     }
 
-    function cachedCredentials(type) {
-        return storageEntries()
-            .map(function(entry) { return entry.value; })
-            .filter(function(credential) { return credential && credential.credentialType === type; });
+    function isEncrypted(value) {
+        return Boolean(value && value.id && value.nonce && value.data);
+    }
+
+    function encryptedCredentialClientId(key) {
+        var parts = key.split(CACHE_KEY_SEPARATOR);
+        return ENCRYPTED_CREDENTIAL_TYPES.indexOf(parts[3]) !== -1 ? parts[4] || null : null;
+    }
+
+    function encryptionCookie() {
+        var cookie = String(document.cookie || '').split(';')
+            .map(function(part) { return part.trim(); })
+            .find(function(part) { return part.indexOf(ENCRYPTION_COOKIE_PREFIX) === 0; });
+        if (!cookie) throw new Error('The Teams token cache is encrypted but its key cookie is missing');
+        var value = JSON.parse(decodeURIComponent(cookie.slice(ENCRYPTION_COOKIE_PREFIX.length)));
+        if (!value.id || !value.key) throw new Error('The Teams token cache key cookie is incomplete');
+        return value;
+    }
+
+    function base64Bytes(text) {
+        var binary = atob(String(text).replace(/-/g, '+').replace(/_/g, '/'));
+        return Uint8Array.from(binary, function(character) { return character.charCodeAt(0); });
+    }
+
+    async function decryptedCredential(baseKey, entry) {
+        var key = await crypto.subtle.deriveKey({
+            name: 'HKDF',
+            salt: base64Bytes(entry.value.nonce),
+            hash: 'SHA-256',
+            info: new TextEncoder().encode(encryptedCredentialClientId(entry.key)),
+        }, baseKey, {name: 'AES-GCM', length: 256}, false, ['decrypt']);
+        try {
+            var data = await crypto.subtle.decrypt({name: 'AES-GCM', iv: new Uint8Array(ENCRYPTION_IV_BYTES)}, key, base64Bytes(entry.value.data));
+            return JSON.parse(new TextDecoder().decode(data));
+        } catch (ex) {
+            throw new Error('A Teams token cache entry cannot be decrypted with the key cookie');
+        }
+    }
+
+    async function cachedValues() {
+        var entries = storageEntries();
+        var values = entries.filter(function(entry) { return !isEncrypted(entry.value); }).map(function(entry) { return entry.value; });
+        var encrypted = entries.filter(function(entry) { return isEncrypted(entry.value) && encryptedCredentialClientId(entry.key); });
+        if (!encrypted.length) return values;
+        var cookie = encryptionCookie();
+        var baseKey = await crypto.subtle.importKey('raw', base64Bytes(cookie.key), 'HKDF', false, ['deriveKey']);
+        var current = encrypted.filter(function(entry) { return entry.value.id === cookie.id; });
+        return values.concat(await Promise.all(current.map(function(entry) { return decryptedCredential(baseKey, entry); })));
+    }
+
+    async function cachedCredentials(type) {
+        return (await cachedValues()).filter(function(credential) { return credential && credential.credentialType === type; });
     }
 
     function hasScopes(scopeList, scopes) {
@@ -178,14 +230,14 @@
         return new Set(credentials.map(function(credential) { return credential.homeAccountId; }));
     }
 
-    function signedInUserId() {
-        var accounts = Array.from(cachedAccounts(cachedCredentials('AccessToken').concat(cachedCredentials('RefreshToken'))));
+    async function signedInUserId() {
+        var accounts = Array.from(cachedAccounts((await cachedCredentials('AccessToken')).concat(await cachedCredentials('RefreshToken'))));
         return accounts.length === 1 ? String(accounts[0] || '').split('.')[0].toLowerCase() || null : null;
     }
 
     async function accessToken(resource) {
-        var accessTokens = cachedCredentials('AccessToken').filter(function(token) { return hasScopes(token.target, resource.scopes); });
-        var refreshTokens = cachedCredentials('RefreshToken');
+        var accessTokens = (await cachedCredentials('AccessToken')).filter(function(token) { return hasScopes(token.target, resource.scopes); });
+        var refreshTokens = await cachedCredentials('RefreshToken');
         var accounts = cachedAccounts(accessTokens.concat(refreshTokens));
         if (accounts.size > 1) throw new Error('Several Teams accounts are cached, the ' + resource.name + ' identity is ambiguous');
         var now = Date.now() / 1000;
@@ -514,7 +566,7 @@
         var thread = threadId ? target.conversationId + ';messageid=' + threadId : target.conversationId;
         var next = conversationPath(thread) + '/messages?view=' + encodeURIComponent(MESSAGE_VIEW) +
             '&pageSize=' + (start ? MESSAGE_PAGE_SIZE : Math.min(limit, MESSAGE_PAGE_SIZE)) + '&startTime=' + (start ? start.id : 1);
-        var me = signedInUserId();
+        var me = await signedInUserId();
         var messages = [];
         var oldestVersion = Infinity;
         while (next && (start || !hasLatestMessages(messages, limit, oldestVersion))) {

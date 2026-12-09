@@ -236,6 +236,24 @@ function refreshToken(homeAccountId = ACCOUNT) {
 }
 
 const VALID_TOKENS = [accessToken('graph-token', NOW_SECONDS + 3600), chatToken()];
+const CACHE_KEY = crypto.getRandomValues(new Uint8Array(32));
+const CACHE_KEY_ID = 'cache-key-id';
+
+function encryptionCookie(key = CACHE_KEY, id = CACHE_KEY_ID) {
+    return `other=1; msal.cache.encryption=${encodeURIComponent(JSON.stringify({id, key: Buffer.from(key).toString('base64url')}))}`;
+}
+
+async function encryptedRefreshToken(id = CACHE_KEY_ID, credential = refreshToken()) {
+    const nonce = crypto.getRandomValues(new Uint8Array(16));
+    const baseKey = await crypto.subtle.importKey('raw', CACHE_KEY, 'HKDF', false, ['deriveKey']);
+    const key = await crypto.subtle.deriveKey(
+        {name: 'HKDF', salt: nonce, hash: 'SHA-256', info: new TextEncoder().encode(credential.clientId)},
+        baseKey, {name: 'AES-GCM', length: 256}, false, ['encrypt'],
+    );
+    const data = await crypto.subtle.encrypt({name: 'AES-GCM', iv: new Uint8Array(12)}, key, new TextEncoder().encode(JSON.stringify(credential)));
+    const value = {id, nonce: Buffer.from(nonce).toString('base64url'), data: Buffer.from(data).toString('base64url'), lastUpdatedAt: '1'};
+    return [`msal.2|${credential.homeAccountId}|login.windows.net|refreshtoken|${credential.clientId}|||`, JSON.stringify(value)];
+}
 
 function jsonResponse(status, payload) {
     return {ok: status >= 200 && status < 300, status, json: async () => payload};
@@ -304,10 +322,11 @@ class FakeMutationObserver {
 
 function environment({
     credentials = VALID_TOKENS, regions = [CHAT_SERVICE], conversations = DEFAULT_CONVERSATIONS, graph = {}, routes = {},
-    elements = [], title = null, documentTitle = 'Chat | Teams', clipboardError = null,
+    elements = [], title = null, documentTitle = 'Chat | Teams', clipboardError = null, storage = [], cookie = '',
 } = {}) {
     const entries = [
         ...credentials.map((credential, index) => [`credential-${index}`, JSON.stringify(credential)]),
+        ...storage,
         ...regions.map((region, index) => [`tmp.auth.v1.user-${index}.Discover.DISCOVER-REGION-GTM`, JSON.stringify({item: {chatServiceAfd: region}})]),
         ['broken', 'not json'],
         ['flag', 'true'],
@@ -344,6 +363,7 @@ function environment({
             setItem: (...args) => writes.push(args),
         },
         document: {
+            cookie,
             title: documentTitle,
             activeElement: null,
             querySelectorAll: selector => (selector === '[data-track-thread-id]' ? elements : []),
@@ -391,7 +411,7 @@ function environment({
             if (!route) throw new Error(`Unexpected request ${init.method} ${url}`);
             return typeof route === 'function' ? route(url, init) : route;
         },
-        URLSearchParams, TextEncoder, crypto, Date, btoa,
+        URLSearchParams, TextEncoder, TextDecoder, crypto, Date, btoa, atob,
     };
     context.Date = class extends Date {
         static now() {
@@ -520,6 +540,40 @@ test('refreshes the chat service token with its own scope', async () => {
     assert.equal(outcome.ok, true, outcome.error);
     assert.match(Object.fromEntries(env.requests[0].body).scope, /^https:\/\/ic3\.teams\.office\.com\/\.default /);
     assert.equal(env.requests.find(request => request.url.startsWith(CHAT_SERVICE)).headers.Authorization, 'Bearer chat-refreshed');
+});
+
+test('refreshes the Graph token with the refresh token MSAL encrypts in the Teams cache', async () => {
+    const env = environment({
+        credentials: [accessToken('expired', NOW_SECONDS + 60), chatToken()],
+        storage: [await encryptedRefreshToken()],
+        cookie: encryptionCookie(),
+        routes: {[TOKEN_URL]: jsonResponse(200, {access_token: 'refreshed', scope: SEND_SCOPES})},
+    });
+    const outcome = await env.teamsGraph({action: 'preview', conversationId: CHAT_ID, html: 'hi'});
+    assert.equal(outcome.ok, true, outcome.error);
+    const refresh = Object.fromEntries(env.requests[0].body);
+    assert.equal(refresh.refresh_token, 'refresh-secret');
+    assert.equal(refresh.client_id, 'teams-client');
+    assert.deepEqual(env.writes, []);
+});
+
+test('ignores the encrypted refresh tokens of another cache key, as MSAL does', async () => {
+    const env = environment({
+        credentials: [accessToken('expired', NOW_SECONDS + 60), chatToken()],
+        storage: [await encryptedRefreshToken('previous-key-id')],
+        cookie: encryptionCookie(),
+    });
+    const outcome = await env.teamsGraph({action: 'preview', conversationId: CHAT_ID, html: 'hi'});
+    assert.deepEqual({...outcome}, {ok: false, error: 'No valid Graph token is cached and 0 Teams refresh tokens were found'});
+    assert.equal(env.requests.length, 0);
+});
+
+test('reports an encrypted Teams cache it cannot decrypt', async () => {
+    const storage = [await encryptedRefreshToken()];
+    const missing = await environment({storage}).teamsGraph({action: 'read', conversationId: CHAT_ID});
+    assert.deepEqual({...missing}, {ok: false, error: 'The Teams token cache is encrypted but its key cookie is missing'});
+    const wrongKey = await environment({storage, cookie: encryptionCookie(new Uint8Array(32))}).teamsGraph({action: 'read', conversationId: CHAT_ID});
+    assert.deepEqual({...wrongKey}, {ok: false, error: 'A Teams token cache entry cannot be decrypted with the key cookie'});
 });
 
 test('reports a refresh failure without leaking token values', async () => {
