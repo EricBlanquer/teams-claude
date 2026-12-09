@@ -74,7 +74,6 @@
     var CHAT_LIST_PREVIEW_PREFIX = 'message-preview-chat-list-item_';
     var CHAT_LIST_PREVIEW_SELECTOR = '[id^="' + CHAT_LIST_PREVIEW_PREFIX + '"]';
     var THEME_PROVIDER_SELECTOR = '.fui-FluentProvider';
-    var TRUNCATION_MARK = '\u2026';
     var FULL_MESSAGE_TYPES = ['Text', 'RichText', 'RichText/Html'];
     var MESSAGE_TOOLTIP_ID = 'teams-assistant-message-tooltip';
     var MESSAGE_TOOLTIP_STATE = '__teamsAssistantMessageTooltip';
@@ -1255,10 +1254,6 @@
         return preview ? {row: row, preview: preview, conversationId: preview.id.slice(CHAT_LIST_PREVIEW_PREFIX.length)} : null;
     }
 
-    function isTruncated(preview) {
-        return preview.textContent.trim().endsWith(TRUNCATION_MARK) || preview.scrollWidth > preview.clientWidth;
-    }
-
     async function fetchLastMessage(conversationId) {
         var clients = {chat: await accessToken(CHAT_SERVICE_RESOURCE), chatService: chatServiceUrl()};
         var conversation = await chatServiceRequest(clients, conversationPath(conversationId) + '?view=' + CONVERSATION_VIEW);
@@ -1425,7 +1420,7 @@
         }
         if (entry && state.pending && entry.row === state.pending.row) return;
         cancelPendingTooltip(state);
-        if (!entry || !isTruncated(entry.preview)) {
+        if (!entry) {
             scheduleTooltipHide(state);
             return;
         }

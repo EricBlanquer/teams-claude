@@ -999,7 +999,7 @@ function tooltipEnvironment({message = lastUserMessage(), routes = {}, themeVari
     return environment({conversations: [conversation(CHAT_ID, {}, message)], routes, themeVariables});
 }
 
-function chatRow(env, text = 'Depuis ton commit 262c979, les jobs\u2026', {overflow = false, conversationId = CHAT_ID} = {}) {
+function chatRow(env, text = 'Depuis ton commit 262c979, les jobs\u2026', conversationId = CHAT_ID) {
     const provider = fakeElement(env, 'div', {}, 'fui-FluentProvider r1');
     const row = fakeElement(env, 'div', {}, 'fui-TreeItemLayout ryb8khq');
     row.rect = {left: 84, right: 452, top: 263, bottom: 315};
@@ -1008,7 +1008,6 @@ function chatRow(env, text = 'Depuis ton commit 262c979, les jobs\u2026', {overf
     const preview = fakeElement(env, 'div', {}, '___1k8kirz');
     preview.id = `message-preview-chat-list-item_${conversationId}`;
     preview.textContent = text;
-    Object.assign(preview, {scrollWidth: overflow ? 342 : 292, clientWidth: 292});
     row.append(title, preview);
     provider.append(row);
     env.document.body.append(provider);
@@ -1056,7 +1055,7 @@ function chatReads(env) {
     return env.requests.filter(request => request.url.startsWith(conversationUrl(CHAT_ID)));
 }
 
-test('shows the full last message of a truncated chat list preview beside its row, in the Teams theme', async () => {
+test('shows the full last message of a chat list conversation beside its row, in the Teams theme', async () => {
     const env = tooltipEnvironment();
     const {row, preview} = chatRow(env);
     env.fire('mouseover', {target: preview});
@@ -1114,11 +1113,11 @@ test('writes the images that did not load as their text: emojis as they are, oth
     assert.equal(paragraph.innerHTML, 'Vu \u{1F602}<img alt="\u{1F609}" itemtype="http://schema.skype.com/Emoji"></img>[image][image]');
 });
 
-test('shows nothing for an untruncated preview or a last message that is not a user text', async () => {
+test('shows a complete preview too, and nothing for a last message that is not a user text', async () => {
+    const complete = tooltipEnvironment({message: lastUserMessage('<p>ok</p>')});
+    assert.notEqual(await hover(complete, chatRow(complete, 'Vous : ok').preview), null);
     const env = tooltipEnvironment({message: lastUserMessage('<URIObject/>', 'RichText/UriObject')});
-    env.fire('mouseover', {target: chatRow(env, 'Vous : ok').preview});
-    assert.deepEqual(pendingTimers(env, 400), []);
-    assert.equal(await hover(env, chatRow(env, 'Lien partagé', {overflow: true}).preview), null);
+    assert.equal(await hover(env, chatRow(env, 'Lien partagé').preview), null);
     assert.equal(chatReads(env).length, 1);
     const deleted = tooltipEnvironment({message: lastUserMessage('')});
     assert.equal(await hover(deleted, chatRow(deleted).preview), null);
@@ -1155,11 +1154,11 @@ test('keeps the tooltip while the pointer is on its row or on the tooltip, and h
     assert.equal(row.isConnected, true);
 });
 
-test('replaces the tooltip at once when the pointer moves to another truncated row', async () => {
+test('replaces the tooltip at once when the pointer moves to another row', async () => {
     const env = tooltipEnvironment();
     const first = chatRow(env);
     await hover(env, first.preview);
-    const other = chatRow(env, 'Autre message\u2026', {conversationId: CHANNEL_ID});
+    const other = chatRow(env, 'Autre message', CHANNEL_ID);
     env.fire('mouseover', {target: other.preview});
     assert.equal(tooltip(env), null);
     assert.equal(pendingTimers(env, 400).length, 1);
