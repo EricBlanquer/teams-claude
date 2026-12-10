@@ -258,6 +258,7 @@ async def handle_terminal(websocket, path):
             os.execv("/bin/bash", ["bash", "-lc", command])
         except OSError:
             os._exit(127)
+    os.set_inheritable(fd, False)
     os.set_blocking(fd, False)
     resize_terminal(fd, cols, rows)
     tasks = [asyncio.create_task(relay_output(websocket, fd)), asyncio.create_task(relay_input(websocket, fd))]

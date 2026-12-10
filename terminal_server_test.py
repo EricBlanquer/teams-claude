@@ -198,6 +198,24 @@ class TerminalServerTest(unittest.TestCase):
                 self.assertEqual(1008, closed.exception.code)
         asyncio.run(exercise())
 
+    def test_a_terminal_holds_no_other_terminal(self):
+        async def exercise():
+            async def open_terminal(command):
+                websocket = await websockets.connect(f"ws://127.0.0.1:{self.port}/shell", origin=ORIGIN)
+                await websocket.send(json.dumps({
+                    "type": "init", "projectPath": str(SERVER.parent), "cols": 80, "rows": 24, "initialCommand": command,
+                }))
+                return websocket
+            first = await open_terminal("exec sleep 60")
+            second = await open_terminal("printf 'MASTERS:%s\\n' \"$(ls -l /proc/$$/fd | grep -c ptmx)\"; exec sleep 60")
+            output = ""
+            while "\r\n" not in output.partition("MASTERS:")[2]:
+                output += json.loads(await asyncio.wait_for(second.recv(), 5))["data"]
+            await first.close()
+            await second.close()
+            self.assertEqual("0", output.partition("MASTERS:")[2].split("\r\n", 1)[0])
+        asyncio.run(exercise())
+
     def test_child_terminal_has_color_environment(self):
         async def exercise():
             async with websockets.connect(f"ws://127.0.0.1:{self.port}/shell", origin=ORIGIN) as websocket:
