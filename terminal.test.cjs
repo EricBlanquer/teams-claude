@@ -34,9 +34,19 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
         node.isConnected = false;
         node.children.forEach(detach);
     }
+    function declarations() {
+        return {
+            set cssText(text) {
+                Object.keys(this).filter(name => name !== 'cssText').forEach(name => delete this[name]);
+                text.split(';').map(item => item.split(':')).filter(parts => parts.length > 1).forEach(([name, ...value]) => {
+                    this[name.trim().replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = value.join(':').trim();
+                });
+            },
+        };
+    }
     function element(tag = 'div') {
         const node = {
-            tag, children: [], style: {}, dataset: {}, isConnected: true,
+            tag, children: [], style: declarations(), dataset: {}, isConnected: true,
             get textContent() { return this.text ?? ''; },
             set textContent(value) { this.text = value; this.children.forEach(detach); this.children = []; },
             focus() { this.focused = true; },
@@ -569,6 +579,20 @@ test('only a deliberate second click on Close closes the session, never a double
     assert.ok(!env.sockets[0].closed);
     close.onclick({detail: 1, stopPropagation() {}});
     assert.ok(env.sockets[0].closed);
+});
+
+test('a Close left unconfirmed gets back the colour of the other buttons', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    const close = env.elements.find(node => node.title === 'Close');
+    const minimize = env.elements.find(node => node.title === 'Minimize');
+    assert.equal(close.style.color, minimize.style.color);
+    close.click();
+    assert.notEqual(close.style.color, minimize.style.color);
+    env.flush();
+    assert.equal(close.textContent, '\u2715');
+    assert.equal(close.style.color, minimize.style.color);
 });
 
 test('a single closed session is reopened by the terminal button or the shortcut', () => {

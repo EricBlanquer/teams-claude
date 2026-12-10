@@ -15,6 +15,7 @@
     var SESSION_LOOKUP_MS = 60000;
     var DETACH_FAILURE_MS = 8000;
     var EARLIER_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    var BUTTON_COLOR = '#ccc';
     var STATUS_CONNECTING = '#f9e2af';
     var STATUS_CONNECTED = '#a6e3a1';
     var STATUS_DISCONNECTED = '#ff6b6b';
@@ -267,7 +268,7 @@ function createTerminal(provider) {
         b.textContent = label;
         b.title = title;
         b.style.cssText =
-            'background:none;border:1px solid #555;color:#ccc;cursor:pointer;' +
+            'background:none;border:1px solid #555;color:' + BUTTON_COLOR + ';cursor:pointer;' +
             'border-radius:3px;padding:1px 8px;font-size:12px;line-height:18px;display:inline-flex;align-items:center;justify-content:center;outline:none;';
         b.onmouseenter = function() { if (!b.disabled) b.style.background = '#444'; };
         b.onmouseleave = function() { b.style.background = 'none'; };
@@ -546,7 +547,7 @@ function createTerminal(provider) {
         if (closeArmTimer) clearTimeout(closeArmTimer);
         closeArmedSlot = closeArmTimer = null;
         closeBtn.textContent = '\u2715';
-        closeBtn.style.color = '';
+        closeBtn.style.color = BUTTON_COLOR;
     }
 
     function setEnabled(button, enabled) {
