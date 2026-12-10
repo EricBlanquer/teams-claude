@@ -713,3 +713,117 @@ test('a session bound to no conversation, or a single session per assistant, mar
     single.flush();
     assert.equal(single.indicatorStyle(), undefined);
 });
+
+const DETACH_TITLE = 'Detach this session into its own window';
+const visibleStart = (env, provider = 'claude') => env.visibleSlots(provider)[0].children[0].children[1];
+
+test('Detach moves the session of the displayed thread into its own window and lets the thread start a new one', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    const detach = env.elements.find(node => node.title === DETACH_TITLE);
+    const close = env.elements.find(node => node.title === 'Close');
+    const others = ['New conversation', 'Reconnect'].map(title => env.elements.find(node => node.title === title));
+    assert.equal(detach.disabled, true);
+    env.button('Start').click();
+    assert.equal(detach.disabled, true);
+    env.sockets[0].open();
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'live'});
+    assert.equal(detach.disabled, false);
+    detach.click();
+    assert.deepEqual(env.sockets[0].sent.at(-1), {type: 'detach', release: {provider: 'claude', conversation: CHAT_A.conversationId}});
+    assert.deepEqual([detach, close, ...others].map(button => button.disabled), [true, true, true, true]);
+    detach.click();
+    assert.equal(env.sockets[0].sent.filter(message => message.type === 'detach').length, 1);
+    let bubbled = false;
+    detach.ondblclick({stopPropagation() { bubbled = true; }});
+    assert.ok(bubbled);
+    env.sockets[0].onmessage({data: JSON.stringify({type: 'detached'})});
+    assert.ok(env.sockets[0].closed);
+    assert.ok(env.terminals[0].disposed);
+    assert.deepEqual(env.sessions(), {});
+    env.flush();
+    assert.deepEqual(env.indicators(), {});
+    assert.equal(env.placeholder(), 'The Claude session of this thread continues in its own window');
+    assert.equal(env.button('Start').title, 'Start a new Claude session for this thread');
+    assert.deepEqual([detach, close, ...others].map(button => button.disabled), [true, true, false, false]);
+    env.page.displayed = CHAT_B;
+    env.tick();
+    env.page.displayed = CHAT_A;
+    env.tick();
+    env.answer(env.lookups.at(-1), {here: true, elsewhere: ['iop'], unreachable: []});
+    assert.equal(env.placeholder(), 'The Claude session of this thread continues in its own window');
+    assert.equal(visibleStart(env).textContent, 'Start');
+    visibleStart(env).click();
+    env.sockets[1].open();
+    assert.ok(env.init(env.sockets[1]).initialCommand.endsWith(threadLaunch('claude', CHAT_A.conversationId, ' --new')));
+    assert.equal(detach.disabled, false);
+    assert.deepEqual(Object.keys(env.sessions()), [CHAT_A.conversationId]);
+});
+
+test('a failed detach keeps the session in Teams and shows why for a while', () => {
+    const env = environment('codex', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    const detach = env.elements.find(node => node.title === DETACH_TITLE);
+    detach.click();
+    assert.deepEqual(env.sockets[0].sent.at(-1), {type: 'detach', release: {provider: 'codex', conversation: CHAT_A.conversationId}});
+    env.sockets[0].onmessage({data: JSON.stringify({type: 'detach-failed', reason: 'Terminator is not installed'})});
+    assert.equal(detach.textContent, '↗ Detach failed: Terminator is not installed');
+    assert.equal(detach.disabled, false);
+    assert.equal(env.elements.find(node => node.title === 'Close').disabled, false);
+    assert.ok(!env.sockets[0].closed);
+    env.terminals[0].input('still here');
+    assert.deepEqual(env.sockets[0].sent.at(-1), {type: 'input', data: 'still here'});
+    env.flush();
+    assert.equal(detach.textContent, '↗');
+    detach.click();
+    env.sockets[0].readyState = 3;
+    env.sockets[0].onclose();
+    assert.equal(detach.disabled, true);
+    assert.equal(env.elements.find(node => node.title === 'New conversation').disabled, false);
+});
+
+test('a thread whose session record could not be released says so', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    env.elements.find(node => node.title === DETACH_TITLE).click();
+    env.sockets[0].onmessage({data: JSON.stringify({type: 'detached', releaseError: 'permission denied'})});
+    assert.equal(env.placeholder(),
+        'The Claude session of this thread continues in its own window, but this thread still refers to it: permission denied');
+});
+
+test('a session detached while another thread is displayed is never closed to limit memory use', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    env.button('Start').click();
+    env.sockets[0].open();
+    env.elements.find(node => node.title === DETACH_TITLE).click();
+    env.page.displayed = CHAT_B;
+    env.tick();
+    env.clock.now += 3600000;
+    const threads = Array.from({length: 8}, (unused, index) => ({...CHAT_B, conversationId: `19:thread-${index}@thread.v2`}));
+    for (const thread of threads) {
+        env.page.displayed = thread;
+        env.tick();
+        env.button('Start').click();
+        env.sockets.at(-1).open();
+    }
+    assert.ok(!env.sockets[0].closed);
+    env.sockets[0].onmessage({data: JSON.stringify({type: 'detached'})});
+    env.page.displayed = CHAT_A;
+    env.tick();
+    assert.equal(env.placeholder(), 'The Claude session of this thread continues in its own window');
+});
+
+test('a single session per assistant detaches without releasing any thread', () => {
+    const env = environment('claude', false, {displayed: CHAT_A});
+    env.sockets[0].open();
+    env.elements.find(node => node.title === DETACH_TITLE).click();
+    assert.deepEqual(env.sockets[0].sent.at(-1), {type: 'detach', release: null});
+    env.sockets[0].onmessage({data: JSON.stringify({type: 'detached'})});
+    assert.equal(env.placeholder(), 'The Claude session continues in its own window');
+    assert.equal(env.button('Start').title, 'Start a new Claude session for this window');
+    env.button('Start').click();
+    env.sockets[1].open();
+    assert.match(env.init(env.sockets[1]).initialCommand, /cd '__USER_HOME__' && \/tmp\/teams-claude-agent; exec bash/);
+});

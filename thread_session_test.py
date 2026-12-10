@@ -3,12 +3,15 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest import mock
 
 import thread_session
+from record_codex_thread_test import HOLDER, RECORDER, USER_THREAD, rollout
 
 
 CONVERSATION = "19:alice@unq.gbl.spaces"
@@ -240,6 +243,52 @@ class ThreadSessionTest(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), {"here": False, "elsewhere": ["eric"], "unreachable": []})
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             thread_session.main(["codex", "--locate"])
+
+    def start_process(self, *arguments, **options):
+        process = subprocess.Popen(arguments, **options)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def wait_for_record(self, path):
+        deadline = time.monotonic() + 5
+        while not path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(thread_session.read_session(path), USER_THREAD)
+
+    def test_release_stops_the_recorder_of_the_thread_and_forgets_its_session_only(self):
+        thread_file = thread_session.session_path(self.home, "codex", CONVERSATION)
+        other_file = thread_session.session_path(self.home, "codex", "19:other@thread.v2")
+        codex = self.start_process(sys.executable, "-c", HOLDER, str(rollout(self.root, USER_THREAD, "user", time.time())),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(codex.stdin.close)
+        self.addCleanup(codex.stdout.close)
+        self.assertEqual(codex.stdout.readline().strip(), "ready")
+        environment = {**os.environ, "TEAMS_CODEX_RECORD_INTERVAL": "0.1"}
+        recorder, other_recorder = (self.start_process("bash", str(RECORDER), str(codex.pid), str(path), env=environment)
+                                    for path in (thread_file, other_file))
+        self.wait_for_record(thread_file)
+        self.wait_for_record(other_file)
+        thread_session.partial_path(thread_file).write_text(USER_THREAD)
+        thread_session.release_session("codex", CONVERSATION, self.home)
+        self.assertIsNotNone(recorder.poll())
+        time.sleep(0.5)
+        self.assertFalse(thread_file.exists())
+        self.assertFalse(thread_session.partial_path(thread_file).exists())
+        self.assertIsNone(other_recorder.poll())
+        self.assertEqual(thread_session.read_session(other_file), USER_THREAD)
+
+    def test_the_release_command_forgets_the_session_bound_to_no_conversation(self):
+        general = thread_session.session_path(self.home, "claude", thread_session.GENERAL_KEY)
+        self.store(self.home, "claude", LOCAL_ID)
+        thread_session.write_session(general, REMOTE_ID)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            thread_session.main(["claude", "--release"])
+        self.assertFalse(general.exists())
+        self.assertEqual(self.stored("claude"), LOCAL_ID)
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
+            thread_session.main(["claude", "--conversation", CONVERSATION, "--release"])
+        self.assertIsNone(self.stored("claude"))
 
 
 if __name__ == "__main__":

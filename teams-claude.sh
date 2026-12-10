@@ -39,7 +39,7 @@ fi
 DEBUG_PORT=9333
 export TEAMS_TERMINAL_PORT=${TEAMS_TERMINAL_PORT:-3001}
 TERMINAL_STARTUP_TIMEOUT_SECONDS=10
-TERMINAL_HEALTH="ready $(sha256sum "$SCRIPT_DIR/terminal_server.py" | cut -d ' ' -f1)"
+TERMINAL_HEALTH="ready $(cat "$SCRIPT_DIR/terminal_server.py" "$SCRIPT_DIR/terminal_relay.py" | sha256sum | cut -d ' ' -f1)"
 FLATPAK_APP="com.github.IsmaelMartinez.teams_for_linux"
 
 # Detect Teams for Linux installation (deb or flatpak)

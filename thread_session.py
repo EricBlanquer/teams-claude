@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -22,6 +23,9 @@ SESSIONS_PATH = Path(".cache") / "teams-claude" / "thread-sessions"
 UNREACHABLE_PATH = Path(".cache") / "teams-claude" / "unreachable-hosts"
 HOSTS_CONFIG = Path(".config") / "conversation-history" / "hosts.json"
 CODEX_THREAD_VARIABLE = "TEAMS_CODEX_THREAD_FILE"
+CODEX_THREAD_RECORDER = "record_codex_thread.sh"
+PROCESSES = Path("/proc")
+RECORDER_STOP_SECONDS = 2
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-o", "LogLevel=ERROR")
 SSH_FAILURE = 255
@@ -212,6 +216,53 @@ def fork_remote(provider, session_id, thread_file):
     return launch(provider, ["--resume", session_id, "--fork-session", "--session-id", fork_id], thread_file)
 
 
+def recorder_processes(thread_file):
+    found = []
+    for entry in PROCESSES.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            arguments = (entry / "cmdline").read_bytes().split(b"\0")[:-1]
+        except OSError:
+            continue
+        if len(arguments) == 4 and Path(os.fsdecode(arguments[1])).name == CODEX_THREAD_RECORDER \
+                and os.fsdecode(arguments[3]) == str(thread_file):
+            found.append(int(entry.name))
+    return found
+
+
+def running(pid):
+    try:
+        return (PROCESSES / str(pid) / "stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def stop_recorders(thread_file):
+    pids = recorder_processes(thread_file)
+    for sent in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            try:
+                os.kill(pid, sent)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + RECORDER_STOP_SECONDS
+        while any(running(pid) for pid in pids) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        pids = [pid for pid in pids if running(pid)]
+        if not pids:
+            return
+    raise OSError(f"the Codex thread recorder of this thread does not stop: {pids}")
+
+
+def release_session(provider, conversation, home=None):
+    home = home or Path.home()
+    thread_file = session_path(home, provider, conversation or GENERAL_KEY)
+    stop_recorders(thread_file)
+    partial_path(thread_file).unlink(missing_ok=True)
+    thread_file.unlink(missing_ok=True)
+
+
 def open_session(provider, conversation, new, home=None, local_host=None, earlier=None):
     home = home or Path.home()
     local_host = local_host or machine_name()
@@ -249,7 +300,16 @@ def main(argv=None):
     parser.add_argument("--earlier-session", help="Claude session id that an earlier version kept in Teams for it")
     parser.add_argument("--locate", action="store_true",
                         help="print as JSON which machines keep a session of the conversation, without opening it")
+    parser.add_argument("--release", action="store_true",
+                        help="forget the session of the conversation, which goes on elsewhere, so the next start opens a new one")
     arguments = parser.parse_args(argv)
+    if arguments.release:
+        try:
+            release_session(arguments.provider, arguments.conversation)
+        except OSError as ex:
+            note(f"the session of this thread could not be released: {ex}")
+            sys.exit(1)
+        return
     if arguments.locate:
         if not arguments.conversation:
             parser.error("--locate needs --conversation")

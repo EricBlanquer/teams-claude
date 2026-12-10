@@ -13,6 +13,7 @@
     var IDLE_SESSION_MS = 120000;
     var MAX_STORED_THREADS = 200;
     var SESSION_LOOKUP_MS = 60000;
+    var DETACH_FAILURE_MS = 8000;
     var EARLIER_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     var STATUS_CONNECTING = '#f9e2af';
     var STATUS_CONNECTED = '#a6e3a1';
@@ -72,6 +73,13 @@
         sessions[key] = {usedAt: Date.now()};
         var keys = Object.keys(sessions).sort(function(first, second) { return (sessions[second].usedAt || 0) - (sessions[first].usedAt || 0); });
         keys.slice(MAX_STORED_THREADS).forEach(function(old) { delete sessions[old]; });
+        localStorage.setItem(storageKey, JSON.stringify(sessions));
+    }
+
+    function forgetStart(storageKey, key) {
+        var sessions = storedThreadSessions(storageKey);
+        if (!Object.prototype.hasOwnProperty.call(sessions, key)) return;
+        delete sessions[key];
         localStorage.setItem(storageKey, JSON.stringify(sessions));
     }
 
@@ -279,10 +287,12 @@ function createTerminal(provider) {
     }
     var reconnectBtn = mkBtn('\u27F3', 'Reconnect');
     var newConvBtn = mkBtn('\u002B', 'New conversation');
+    var detachBtn = mkBtn('\u2197', 'Detach this session into its own window');
     var minimizeBtn = mkBtn('\u25BC', 'Minimize');
     var closeBtn = mkBtn('\u2715', 'Close');
     btnContainer.appendChild(newConvBtn);
     btnContainer.appendChild(reconnectBtn);
+    btnContainer.appendChild(detachBtn);
     btnContainer.appendChild(minimizeBtn);
     btnContainer.appendChild(closeBtn);
 
@@ -341,6 +351,7 @@ function createTerminal(provider) {
     function setStatus(slot, color) {
         slot.status = color;
         if (slot === current) statusDot.style.background = color;
+        refreshDetachButton();
     }
 
     function slotFor(key, conversation) {
@@ -349,7 +360,7 @@ function createTerminal(provider) {
             slot = slots[key] = {
                 key: key, conversationId: conversation ? conversation.conversationId : null,
                 container: document.createElement('div'), term: null, fitAddon: null, ws: null, startButton: null,
-                lookedUpAt: null, location: null,
+                lookedUpAt: null, location: null, detaching: false, detachFailure: null, detached: false, releaseError: null,
                 evicted: false, lastCols: 0, lastRows: 0, lastOutput: 0, shownAt: 0, status: STATUS_DISCONNECTED,
             };
             slot.container.style.cssText = 'height:100%;display:none;';
@@ -368,6 +379,7 @@ function createTerminal(provider) {
             if (threaded && !slot.term) lookUpSession(slot);
             fitTerminal();
             refreshCloseButton();
+            refreshDetachButton();
         }
         slot.shownAt = Date.now();
         return slot;
@@ -403,6 +415,10 @@ function createTerminal(provider) {
     }
 
     function placeholderText(slot, here, elsewhere) {
+        if (slot.detached) {
+            var detachedText = 'The ' + label + ' session ' + (slot.conversationId ? 'of this thread ' : '') + 'continues in its own window';
+            return slot.releaseError ? detachedText + ', but this thread still refers to it: ' + slot.releaseError : detachedText;
+        }
         if (!slot.conversationId) return 'No Teams conversation is displayed';
         if (slot.evicted) return 'The ' + label + ' session of this thread was closed to limit memory use';
         if (here) return 'The ' + label + ' session of this thread is not running';
@@ -413,8 +429,8 @@ function createTerminal(provider) {
 
     function renderPlaceholder(slot) {
         slot.container.textContent = '';
-        var here = startedHere(storageKey, slot.key) || Boolean(slot.location && slot.location.here);
-        var elsewhere = !here && slot.location ? slot.location.elsewhere : [];
+        var here = !slot.detached && (startedHere(storageKey, slot.key) || Boolean(slot.location && slot.location.here));
+        var elsewhere = !here && !slot.detached && slot.location ? slot.location.elsewhere : [];
         var stored = here || elsewhere.length > 0;
         var box = document.createElement('div');
         box.style.cssText =
@@ -425,14 +441,15 @@ function createTerminal(provider) {
         var start = document.createElement('button');
         start.type = 'button';
         start.textContent = stored ? 'Resume' : 'Start';
-        start.title = elsewhere.length
-            ? 'Continue here the ' + label + ' session of this thread from ' + elsewhere.join(', ')
-            : start.textContent + ' the ' + label + ' session of ' + (slot.conversationId ? 'this thread' : 'this window');
+        var place = slot.conversationId ? 'this thread' : 'this window';
+        if (elsewhere.length) start.title = 'Continue here the ' + label + ' session of this thread from ' + elsewhere.join(', ');
+        else if (slot.detached) start.title = 'Start a new ' + label + ' session for ' + place;
+        else start.title = start.textContent + ' the ' + label + ' session of ' + place;
         start.style.cssText =
             'background:#2d2b55;border:1px solid #6c5ce7;color:#e2e0f0;cursor:pointer;border-radius:3px;padding:4px 14px;font:inherit;';
         start.onclick = function(e) {
             e.stopPropagation();
-            connectShell(slot, false);
+            connectShell(slot, slot.detached);
         };
         box.appendChild(text);
         box.appendChild(start);
@@ -441,6 +458,8 @@ function createTerminal(provider) {
     }
 
     function closeSlot(slot) {
+        slot.detaching = false;
+        slot.detachFailure = null;
         if (slot.ws) { slot.ws.onopen = slot.ws.onmessage = slot.ws.onclose = slot.ws.onerror = null; slot.ws.close(); }
         if (slot.term) slot.term.dispose();
         slot.ws = slot.term = slot.fitAddon = slot.startButton = null;
@@ -457,7 +476,7 @@ function createTerminal(provider) {
         var now = Date.now();
         var live = Object.keys(slots).map(function(key) { return slots[key]; })
             .filter(function(slot) { return slot !== starting && liveSession(slot); });
-        var idle = live.filter(function(slot) { return slot !== current && now - slot.lastOutput >= IDLE_SESSION_MS; })
+        var idle = live.filter(function(slot) { return slot !== current && !slot.detaching && now - slot.lastOutput >= IDLE_SESSION_MS; })
             .sort(function(first, second) { return first.shownAt - second.shownAt; });
         for (var count = live.length; count >= MAX_LIVE_SESSIONS && idle.length; count--) {
             var slot = idle.shift();
@@ -537,9 +556,51 @@ function createTerminal(provider) {
     }
 
     function refreshCloseButton() {
-        var disabled = threaded && !(current && current.term);
+        var disabled = (threaded && !(current && current.term)) || Boolean(current && current.detaching);
         if (closeArmedSlot && (disabled || closeArmedSlot !== current)) disarmClose();
         setEnabled(closeBtn, !disabled);
+    }
+
+    function refreshDetachButton() {
+        var detaching = Boolean(current && current.detaching);
+        var failure = current && current.detachFailure;
+        detachBtn.textContent = failure ? '\u2197 Detach failed: ' + failure.reason : '\u2197';
+        detachBtn.style.color = failure ? '#f38ba8' : '';
+        setEnabled(detachBtn, Boolean(current && current.ws && current.ws.readyState === 1) && !detaching);
+        setEnabled(newConvBtn, !detaching);
+        setEnabled(reconnectBtn, !detaching);
+    }
+
+    function detachSession(slot) {
+        slot.detaching = true;
+        slot.detachFailure = null;
+        refreshDetachButton();
+        refreshCloseButton();
+        slot.ws.send(JSON.stringify({
+            type: 'detach', release: threaded ? {provider: provider, conversation: slot.conversationId} : null,
+        }));
+    }
+
+    function finishDetach(slot, releaseError) {
+        closeSlot(slot);
+        if (threaded) forgetStart(storageKey, slot.key);
+        slot.detached = true;
+        slot.releaseError = typeof releaseError === 'string' ? releaseError : null;
+        slot.location = slot.lookedUpAt = null;
+        renderPlaceholder(slot);
+    }
+
+    function failDetach(slot, reason) {
+        var failure = {reason: typeof reason === 'string' ? reason : 'unknown error'};
+        slot.detaching = false;
+        slot.detachFailure = failure;
+        refreshDetachButton();
+        refreshCloseButton();
+        setTimeout(function() {
+            if (slot.detachFailure !== failure) return;
+            slot.detachFailure = null;
+            refreshDetachButton();
+        }, DETACH_FAILURE_MS);
     }
 
     function closeCurrentSession() {
@@ -631,6 +692,8 @@ function createTerminal(provider) {
         closeSlot(slot);
         slot.container.textContent = '';
         slot.evicted = false;
+        slot.detached = false;
+        slot.releaseError = null;
         slot.lastCols = slot.lastRows = 0;
         slot.lastOutput = Date.now();
         setStatus(slot, STATUS_CONNECTING);
@@ -688,16 +751,21 @@ function createTerminal(provider) {
         };
 
         ws.onmessage = function(event) {
-            try {
-                var msg = JSON.parse(event.data);
-                if (msg.type === 'output' && msg.data) {
-                    term.write(msg.data);
-                    slot.lastOutput = Date.now();
-                }
-            } catch(e) {}
+            var msg;
+            try { msg = JSON.parse(event.data); } catch (ex) { return; }
+            if (msg.type === 'output' && msg.data) {
+                term.write(msg.data);
+                slot.lastOutput = Date.now();
+            } else if (msg.type === 'detached') {
+                finishDetach(slot, msg.releaseError);
+            } else if (msg.type === 'detach-failed') {
+                failDetach(slot, msg.reason);
+            }
         };
 
         ws.onclose = function() {
+            slot.detaching = false;
+            refreshCloseButton();
             setStatus(slot, STATUS_DISCONNECTED);
             setSessionState(provider, slot.conversationId, null);
             term.write('\r\n\x1b[31m[Disconnected]\x1b[0m\r\n');
@@ -741,6 +809,11 @@ function createTerminal(provider) {
 
     reconnectBtn.onclick = function(e) { e.stopPropagation(); if (current) connectShell(current, false); };
     newConvBtn.onclick = function(e) { e.stopPropagation(); if (current) connectShell(current, true); };
+    detachBtn.onclick = function(e) {
+        e.stopPropagation();
+        if (current && current.ws && current.ws.readyState === 1 && !current.detaching) detachSession(current);
+    };
+    detachBtn.ondblclick = function(e) { e.stopPropagation(); };
 
     // Image paste: decode and write to disk via temp shell, then send path to Codex
     function saveImageAndSendPath(blob) {

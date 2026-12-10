@@ -9,14 +9,20 @@ import http
 import json
 import os
 import pty
+import shutil
 import signal
+import socket
 import struct
 import sys
+import tempfile
 import termios
+from collections import namedtuple
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import websockets
+
+import terminal_relay
 
 
 ORIGIN = "https://teams.cloud.microsoft"
@@ -26,9 +32,18 @@ MAX_URL_SIZE = 16384
 MAX_CONVERSATION_SIZE = 512
 THREAD_SESSION = Path(__file__).with_name("thread_session.py")
 SESSION_PROVIDERS = {"claude", "codex"}
+TERMINAL_RELAY = Path(__file__).with_name("terminal_relay.py")
 LOCATE_TIMEOUT = 30
+RELEASE_TIMEOUT = 10
+DETACH_WINDOW_TIMEOUT = 30
 BACKGROUND_TASKS = set()
-HEALTH_RESPONSE = b"ready " + hashlib.sha256(Path(__file__).read_bytes()).hexdigest().encode() + b"\n"
+DetachRequest = namedtuple("DetachRequest", "release")
+HEALTH_RESPONSE = b"ready " + hashlib.sha256(
+    Path(__file__).read_bytes() + TERMINAL_RELAY.read_bytes()).hexdigest().encode() + b"\n"
+
+
+class DetachFailure(Exception):
+    pass
 
 
 def terminal_size(message):
@@ -146,6 +161,8 @@ async def relay_input(websocket, fd):
                 await write_terminal(fd, data.encode("utf-8"))
             elif message.get("type") == "resize":
                 resize_terminal(fd, *terminal_size(message))
+            elif message.get("type") == "detach":
+                return DetachRequest(detach_release(message.get("release")))
             else:
                 raise ValueError("Invalid message type")
         except (TypeError, ValueError, AttributeError):
@@ -230,6 +247,136 @@ async def locate_thread_session(websocket):
     await websocket.close()
 
 
+def detach_release(release):
+    if release is None:
+        return None
+    if release.get("provider") not in SESSION_PROVIDERS:
+        raise ValueError("Invalid release")
+    conversation = release.get("conversation")
+    return release["provider"], None if conversation is None else thread_conversation(conversation)
+
+
+async def notify(websocket, message):
+    try:
+        await websocket.send(json.dumps(message))
+    except websockets.ConnectionClosed:
+        pass
+
+
+async def window_failure(window):
+    status = await window.wait()
+    if status == 0:
+        await asyncio.get_running_loop().create_future()
+    return status
+
+
+async def open_relay_window(listener, path):
+    terminator = shutil.which("terminator")
+    if terminator is None:
+        raise DetachFailure("Terminator is not installed")
+    window = await asyncio.create_subprocess_exec(
+        terminator, "-x", sys.executable, str(TERMINAL_RELAY), path,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        cwd=Path.home(),
+        start_new_session=True,
+    )
+    keep_in_background(window.wait())
+    accepting = asyncio.ensure_future(asyncio.get_running_loop().sock_accept(listener))
+    failing = asyncio.ensure_future(window_failure(window))
+    done, pending = await asyncio.wait((accepting, failing), timeout=DETACH_WINDOW_TIMEOUT,
+                                       return_when=asyncio.FIRST_COMPLETED)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    if accepting in done:
+        return accepting.result()[0]
+    if failing in done:
+        raise DetachFailure(f"Terminator exited with status {failing.result()}")
+    raise DetachFailure("the new window did not open")
+
+
+async def receive_exactly(connection, size):
+    loop = asyncio.get_running_loop()
+    data = b""
+    while len(data) < size:
+        chunk = await loop.sock_recv(connection, size - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+async def hand_over_to_window(fd, output):
+    with tempfile.TemporaryDirectory(prefix="teams-terminal-") as directory, \
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        path = os.path.join(directory, "relay")
+        listener.bind(path)
+        listener.listen(1)
+        listener.setblocking(False)
+        connection = await open_relay_window(listener, path)
+    with connection:
+        if output.done():
+            raise DetachFailure("the session ended")
+        output.cancel()
+        await asyncio.gather(output, return_exceptions=True)
+        connection.setblocking(False)
+        socket.send_fds(connection, [terminal_relay.HANDOVER], [fd])
+        ready = await asyncio.wait_for(receive_exactly(connection, len(terminal_relay.READY)),
+                                       terminal_relay.HANDOVER_TIMEOUT)
+        if ready != terminal_relay.READY:
+            raise DetachFailure("the new window did not take over the session")
+        await asyncio.get_running_loop().sock_sendall(connection, terminal_relay.GO)
+
+
+async def release_thread_session(provider, conversation):
+    arguments = [provider, "--release"] + ([] if conversation is None else ["--conversation=" + conversation])
+    returncode, _, errors = await run_thread_session(*arguments, timeout=RELEASE_TIMEOUT)
+    if returncode == 0:
+        return None
+    lines = errors.decode(errors="replace").strip().splitlines()
+    return lines[-1] if lines else "the thread session launcher did not release it"
+
+
+async def detach_terminal(websocket, fd, output, release):
+    try:
+        await hand_over_to_window(fd, output)
+    except (DetachFailure, OSError, asyncio.TimeoutError) as ex:
+        print(f"Detach failed: {ex!r}", file=sys.stderr, flush=True)
+        if output.cancelled():
+            output = asyncio.create_task(relay_output(websocket, fd))
+            terminal_relay.redraw(fd, terminal_relay.window_size(fd))
+        reason = str(ex) if isinstance(ex, DetachFailure) else "the new window did not take over the session"
+        await notify(websocket, {"type": "detach-failed", "reason": reason})
+        return False, output
+    result = {"type": "detached"}
+    if release is not None:
+        error = await release_thread_session(*release)
+        if error:
+            result["releaseError"] = error
+    await notify(websocket, result)
+    return True, output
+
+
+async def reap_terminal(pid):
+    loop = asyncio.get_running_loop()
+    exited = loop.create_future()
+
+    def note_exit():
+        if not exited.done():
+            exited.set_result(None)
+
+    pidfd = os.pidfd_open(pid)
+    loop.add_reader(pidfd, note_exit)
+    try:
+        await exited
+    finally:
+        loop.remove_reader(pidfd)
+        os.close(pidfd)
+    os.waitpid(pid, 0)
+
+
 async def handle_terminal(websocket, path):
     if path == "/open-url":
         await open_browser_link(websocket)
@@ -275,18 +422,29 @@ async def handle_terminal(websocket, path):
     os.set_inheritable(fd, False)
     os.set_blocking(fd, False)
     resize_terminal(fd, cols, rows)
-    tasks = [asyncio.create_task(relay_output(websocket, fd)), asyncio.create_task(relay_input(websocket, fd))]
+    output = asyncio.create_task(relay_output(websocket, fd))
+    requests = asyncio.create_task(relay_input(websocket, fd))
+    detached = False
     try:
-        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        for task in done:
-            if task.exception() is not None:
-                raise task.exception()
+        while not detached:
+            done, _ = await asyncio.wait((output, requests), return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception() is not None:
+                    raise task.exception()
+            if output in done or requests.result() is None:
+                break
+            detached, output = await detach_terminal(websocket, fd, output, requests.result().release)
+            if not detached:
+                requests = asyncio.create_task(relay_input(websocket, fd))
     finally:
+        output.cancel()
+        requests.cancel()
+        await asyncio.gather(output, requests, return_exceptions=True)
         os.close(fd)
-        await stop_terminal(pid)
+        if detached:
+            keep_in_background(reap_terminal(pid))
+        else:
+            await stop_terminal(pid)
         await websocket.close()
 
 

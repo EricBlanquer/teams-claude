@@ -1,11 +1,17 @@
 import asyncio
+import fcntl
 import hashlib
 import json
 import os
+import pty
+import select
+import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 import urllib.request
@@ -17,7 +23,19 @@ import thread_session
 
 
 SERVER = Path(__file__).with_name("terminal_server.py")
+RELAY = Path(__file__).with_name("terminal_relay.py")
 ORIGIN = "https://teams.cloud.microsoft"
+CONVERSATION = "19:alice@unq.gbl.spaces"
+FAKE_TERMINATOR = """#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ["TEST_TERMINATOR_LOG"], "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\\n")
+sys.exit(int(os.environ.get("TEST_TERMINATOR_STATUS", "0")))
+"""
+DETACHABLE_SESSION = (
+    "trap 'printf \"WINCH:%s\\n\" \"$(stty size)\"' WINCH; printf 'PID:%s\\n' \"$$\"; "
+    "while :; do if IFS= read -r -t 0.2 line; then [ \"$line\" = quit ] && exit; printf 'GOT:%s\\n' \"$line\"; fi; done"
+)
 
 
 def start_server(extra_env=None):
@@ -33,7 +51,7 @@ def start_server(extra_env=None):
     for _ in range(50):
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=0.2) as response:
-                if response.read() == b"ready " + hashlib.sha256(SERVER.read_bytes()).hexdigest().encode() + b"\n":
+                if response.read() == b"ready " + hashlib.sha256(SERVER.read_bytes() + RELAY.read_bytes()).hexdigest().encode() + b"\n":
                     return process, port
         except OSError:
             if process.poll() is not None:
@@ -42,6 +60,71 @@ def start_server(extra_env=None):
     process.kill()
     process.wait(timeout=5)
     raise RuntimeError("Terminal server did not start")
+
+
+async def receive_until(websocket, marker):
+    output = ""
+    while marker not in output:
+        message = json.loads(await asyncio.wait_for(websocket.recv(), 5))
+        if message["type"] != "output":
+            raise AssertionError(f"unexpected {message} before {marker!r}")
+        output += message["data"]
+    return output
+
+
+async def next_notice(websocket, timeout=10):
+    while True:
+        message = json.loads(await asyncio.wait_for(websocket.recv(), timeout))
+        if message["type"] != "output":
+            return message
+
+
+async def start_detachable_session(websocket):
+    await websocket.send(json.dumps({
+        "type": "init", "projectPath": str(SERVER.parent), "cols": 80, "rows": 24, "initialCommand": DETACHABLE_SESSION,
+    }))
+    output = await receive_until(websocket, "PID:")
+    while "\r\n" not in output.partition("PID:")[2]:
+        output += await receive_until(websocket, "\r\n")
+    return int(output.partition("PID:")[2].split("\r\n", 1)[0])
+
+
+async def terminator_call(log):
+    for _ in range(200):
+        if log.exists() and log.read_text().strip():
+            return json.loads(log.read_text().splitlines()[0])
+        await asyncio.sleep(0.05)
+    raise AssertionError("Terminator was not started")
+
+
+def open_window(arguments, rows, cols):
+    window, master = pty.fork()
+    if window == 0:
+        try:
+            fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+            os.execv(arguments[1], arguments[1:])
+        finally:
+            os._exit(127)
+    return window, master
+
+
+def read_until(fd, marker):
+    output = b""
+    deadline = time.monotonic() + 5
+    while marker not in output:
+        readable, _, _ = select.select([fd], [], [], max(0, deadline - time.monotonic()))
+        if not readable:
+            raise AssertionError(f"{marker!r} not in {output!r}")
+        output += os.read(fd, 65536)
+    return output
+
+
+def wait_until_reaped(pid):
+    for _ in range(100):
+        if not os.path.exists(f"/proc/{pid}"):
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"process {pid} was not reaped")
 
 
 class TerminalServerTest(unittest.TestCase):
@@ -255,6 +338,105 @@ class TerminalServerTest(unittest.TestCase):
             if process.poll() is None:
                 process.kill()
             process.communicate(timeout=5)
+
+    def start_detachable_server(self, directory, **environment):
+        home = Path(directory, "home")
+        home.mkdir()
+        fake_bin = Path(directory, "bin")
+        fake_bin.mkdir()
+        (fake_bin / "terminator").write_text(FAKE_TERMINATOR)
+        (fake_bin / "terminator").chmod(0o700)
+        log = Path(directory, "terminator.jsonl")
+        process, port = start_server({
+            "HOME": str(home), "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"], "TEST_TERMINATOR_LOG": str(log),
+            **environment,
+        })
+        self.addCleanup(process.communicate, timeout=5)
+        self.addCleanup(process.terminate)
+        return home, port, log
+
+    def open_detached_window(self, log_arguments, rows, cols):
+        self.assertEqual(["-x", sys.executable, str(RELAY)], log_arguments[:3])
+        window, master = open_window(log_arguments, rows, cols)
+        self.addCleanup(os.close, master)
+        return window, master
+
+    def test_a_detached_session_goes_on_in_its_window_and_releases_its_thread(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home, port, log = self.start_detachable_server(directory)
+            record = thread_session.session_path(home, "claude", CONVERSATION)
+            other = thread_session.session_path(home, "claude", "19:bob@unq.gbl.spaces")
+            for path in (record, other):
+                thread_session.write_session(path, "11111111-1111-4111-8111-111111111111")
+
+            async def detach():
+                async with websockets.connect(f"ws://127.0.0.1:{port}/shell", origin=ORIGIN) as websocket:
+                    session = await start_detachable_session(websocket)
+                    await websocket.send(json.dumps({
+                        "type": "detach", "release": {"provider": "claude", "conversation": CONVERSATION},
+                    }))
+                    window, master = self.open_detached_window(await terminator_call(log), 30, 100)
+                    self.assertEqual({"type": "detached"}, await next_notice(websocket))
+                    await asyncio.wait_for(websocket.wait_closed(), 5)
+                    self.assertEqual(1000, websocket.close_code)
+                    return session, window, master
+
+            session, window, master = asyncio.run(detach())
+            self.assertFalse(record.exists())
+            self.assertTrue(other.exists())
+            read_until(master, b"WINCH:30 100")
+            os.write(master, b"hello\r")
+            read_until(master, b"GOT:hello")
+            self.assertTrue(os.path.exists(f"/proc/{session}"))
+            os.write(master, b"quit\r")
+            self.assertEqual(0, os.waitpid(window, 0)[1])
+            wait_until_reaped(session)
+
+    def test_closing_the_window_of_a_detached_session_of_the_same_size_ends_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, port, log = self.start_detachable_server(directory)
+
+            async def detach():
+                async with websockets.connect(f"ws://127.0.0.1:{port}/shell", origin=ORIGIN) as websocket:
+                    session = await start_detachable_session(websocket)
+                    await websocket.send(json.dumps({"type": "detach", "release": None}))
+                    window, master = self.open_detached_window(await terminator_call(log), 24, 80)
+                    self.assertEqual({"type": "detached"}, await next_notice(websocket))
+                    return session, window, master
+
+            session, window, master = asyncio.run(detach())
+            read_until(master, b"WINCH:24 80")
+            os.kill(window, signal.SIGHUP)
+            os.waitpid(window, 0)
+            wait_until_reaped(session)
+
+    def test_a_failed_detach_keeps_the_session_in_teams(self):
+        for environment, reason in (({"TEST_TERMINATOR_STATUS": "3"}, "Terminator exited with status 3"),
+                                    ({"PATH": "/nonexistent"}, "Terminator is not installed")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                _, port, _ = self.start_detachable_server(directory, **environment)
+
+                async def fail():
+                    async with websockets.connect(f"ws://127.0.0.1:{port}/shell", origin=ORIGIN) as websocket:
+                        await start_detachable_session(websocket)
+                        await websocket.send(json.dumps({"type": "detach", "release": None}))
+                        self.assertEqual({"type": "detach-failed", "reason": reason}, await next_notice(websocket))
+                        await websocket.send(json.dumps({"type": "input", "data": "after\n"}))
+                        await receive_until(websocket, "GOT:after")
+                asyncio.run(fail())
+
+    def test_an_invalid_detach_request_ends_the_session(self):
+        for release in ({"provider": "bash", "conversation": CONVERSATION}, {"provider": "claude", "conversation": "a b"},
+                        {"provider": "claude", "conversation": 3}, ["claude"]):
+            with self.subTest(release=release):
+                async def detach():
+                    async with websockets.connect(f"ws://127.0.0.1:{self.port}/shell", origin=ORIGIN) as websocket:
+                        session = await start_detachable_session(websocket)
+                        await websocket.send(json.dumps({"type": "detach", "release": release}))
+                        await asyncio.wait_for(websocket.wait_closed(), 5)
+                        self.assertEqual(1008, websocket.close_code)
+                        return session
+                wait_until_reaped(asyncio.run(detach()))
 
 
 if __name__ == "__main__":
