@@ -143,7 +143,7 @@ class TerminalServerTest(unittest.TestCase):
             remote_record = "22222222-2222-4222-8222-222222222222"
             hosts = home / ".config" / "conversation-history" / "hosts.json"
             hosts.parent.mkdir(parents=True)
-            hosts.write_text(json.dumps({"hosts": [{"name": "eric", "ssh": "eric"},
+            hosts.write_text(json.dumps({"hosts": [{"name": "other-machine", "ssh": "other-machine"},
                                                    {"name": socket.gethostname().split(".", 1)[0], "ssh": "local"}]}))
             fake_bin = Path(directory, "bin")
             fake_bin.mkdir()
@@ -160,9 +160,9 @@ class TerminalServerTest(unittest.TestCase):
                         return json.loads(await asyncio.wait_for(websocket.recv(), 10))
 
                 self.assertEqual(asyncio.run(lookup("claude", conversation)),
-                                 {"here": True, "elsewhere": ["eric"], "unreachable": []})
+                                 {"here": True, "elsewhere": ["other-machine"], "unreachable": []})
                 self.assertEqual(asyncio.run(lookup("codex", "--new")),
-                                 {"here": False, "elsewhere": ["eric"], "unreachable": []})
+                                 {"here": False, "elsewhere": ["other-machine"], "unreachable": []})
                 self.assertEqual(sorted(path.parent.name for path in (home / ".cache").rglob("*") if path.is_file()), ["claude"])
             finally:
                 process.terminate()
