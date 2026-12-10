@@ -747,6 +747,8 @@ test('Detach moves the session of the displayed thread into its own window and l
     const close = env.elements.find(node => node.title === 'Close');
     const others = ['New conversation', 'Reconnect'].map(title => env.elements.find(node => node.title === title));
     assert.equal(detach.disabled, true);
+    assert.ok(!detach.style.opacity);
+    assert.equal(close.style.opacity, '0.4');
     env.button('Start').click();
     assert.equal(detach.disabled, true);
     env.sockets[0].open();
@@ -756,6 +758,7 @@ test('Detach moves the session of the displayed thread into its own window and l
     detach.click();
     assert.deepEqual(env.sockets[0].sent.at(-1), {type: 'detach', release: {provider: 'claude', conversation: CHAT_A.conversationId}});
     assert.deepEqual([detach, close, ...others].map(button => button.disabled), [true, true, true, true]);
+    assert.deepEqual([detach, close, ...others].map(button => button.style.opacity), ['0.4', '0.4', '0.4', '0.4']);
     detach.click();
     assert.equal(env.sockets[0].sent.filter(message => message.type === 'detach').length, 1);
     let bubbled = false;
@@ -808,6 +811,7 @@ test('a failed detach keeps the session in Teams and shows why for a while', () 
     env.sockets[0].readyState = 3;
     env.sockets[0].onclose();
     assert.equal(detach.disabled, true);
+    assert.ok(!detach.style.opacity);
     assert.equal(env.elements.find(node => node.title === 'New conversation').disabled, false);
 });
 
