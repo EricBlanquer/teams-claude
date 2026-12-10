@@ -551,9 +551,17 @@ function createTerminal(provider) {
     }
 
     function setEnabled(button, enabled) {
-        button.disabled = !enabled;
-        button.style.opacity = enabled ? '' : '0.4';
-        button.style.cursor = enabled ? 'pointer' : 'default';
+        setClickable(button, enabled);
+        setDimmed(button, !enabled);
+    }
+
+    function setClickable(button, clickable) {
+        button.disabled = !clickable;
+        button.style.cursor = clickable ? 'pointer' : 'default';
+    }
+
+    function setDimmed(button, dimmed) {
+        button.style.opacity = dimmed ? '0.4' : '';
     }
 
     function refreshCloseButton() {
