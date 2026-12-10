@@ -791,8 +791,11 @@ test('a failed detach keeps the session in Teams and shows why for a while', () 
     const detach = env.elements.find(node => node.title === DETACH_TITLE);
     detach.click();
     assert.deepEqual(env.sockets[0].sent.at(-1), {type: 'detach', release: {provider: 'codex', conversation: CHAT_A.conversationId}});
+    const minimize = env.elements.find(node => node.title === 'Minimize');
+    assert.equal(detach.style.color, minimize.style.color);
     env.sockets[0].onmessage({data: JSON.stringify({type: 'detach-failed', reason: 'Terminator is not installed'})});
     assert.equal(detach.textContent, '↗ Detach failed: Terminator is not installed');
+    assert.notEqual(detach.style.color, minimize.style.color);
     assert.equal(detach.disabled, false);
     assert.equal(env.elements.find(node => node.title === 'Close').disabled, false);
     assert.ok(!env.sockets[0].closed);
@@ -800,6 +803,7 @@ test('a failed detach keeps the session in Teams and shows why for a while', () 
     assert.deepEqual(env.sockets[0].sent.at(-1), {type: 'input', data: 'still here'});
     env.flush();
     assert.equal(detach.textContent, '↗');
+    assert.equal(detach.style.color, minimize.style.color);
     detach.click();
     env.sockets[0].readyState = 3;
     env.sockets[0].onclose();

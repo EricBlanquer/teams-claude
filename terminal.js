@@ -566,7 +566,7 @@ function createTerminal(provider) {
         var detaching = Boolean(current && current.detaching);
         var failure = current && current.detachFailure;
         detachBtn.textContent = failure ? '\u2197 Detach failed: ' + failure.reason : '\u2197';
-        detachBtn.style.color = failure ? '#f38ba8' : '';
+        detachBtn.style.color = failure ? '#f38ba8' : BUTTON_COLOR;
         setEnabled(detachBtn, Boolean(current && current.ws && current.ws.readyState === 1) && !detaching);
         setEnabled(newConvBtn, !detaching);
         setEnabled(reconnectBtn, !detaching);
