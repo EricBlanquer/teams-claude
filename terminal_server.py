@@ -27,7 +27,7 @@ MAX_CONVERSATION_SIZE = 512
 THREAD_SESSION = Path(__file__).with_name("thread_session.py")
 SESSION_PROVIDERS = {"claude", "codex"}
 LOCATE_TIMEOUT = 30
-BROWSER_WAITERS = set()
+BACKGROUND_TASKS = set()
 HEALTH_RESPONSE = b"ready " + hashlib.sha256(Path(__file__).read_bytes()).hexdigest().encode() + b"\n"
 
 
@@ -43,6 +43,38 @@ def terminal_size(message):
 
 def resize_terminal(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def keep_in_background(awaitable):
+    task = asyncio.ensure_future(awaitable)
+    BACKGROUND_TASKS.add(task)
+    task.add_done_callback(BACKGROUND_TASKS.discard)
+
+
+def thread_conversation(conversation):
+    if not isinstance(conversation, str) or not 0 < len(conversation) <= MAX_CONVERSATION_SIZE:
+        raise ValueError("Invalid conversation")
+    if any(character.isspace() or not character.isprintable() for character in conversation):
+        raise ValueError("Invalid conversation")
+    return conversation
+
+
+async def run_thread_session(*arguments, timeout):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, str(THREAD_SESSION), *arguments,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        output, errors = await asyncio.wait_for(process.communicate(), timeout)
+    except asyncio.TimeoutError:
+        output = errors = b""
+    finally:
+        if process.returncode is None:
+            process.kill()
+            await process.wait()
+    return process.returncode, output, errors
 
 
 async def write_terminal(fd, data):
@@ -162,9 +194,7 @@ async def open_browser_link(websocket):
             stderr=asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
-        waiter = asyncio.create_task(process.wait())
-        BROWSER_WAITERS.add(waiter)
-        waiter.add_done_callback(BROWSER_WAITERS.discard)
+        keep_in_background(process.wait())
     except (asyncio.TimeoutError, TypeError, ValueError, AttributeError, websockets.ConnectionClosed):
         await websocket.close(code=1008, reason="Invalid browser link")
         return
@@ -178,32 +208,16 @@ async def locate_thread_session(websocket):
     try:
         message = json.loads(await asyncio.wait_for(websocket.recv(), 10))
         provider = message.get("provider")
-        conversation = message.get("conversation")
         if provider not in SESSION_PROVIDERS:
             raise ValueError("Invalid provider")
-        if not isinstance(conversation, str) or not 0 < len(conversation) <= MAX_CONVERSATION_SIZE:
-            raise ValueError("Invalid conversation")
-        if any(character.isspace() or not character.isprintable() for character in conversation):
-            raise ValueError("Invalid conversation")
+        conversation = thread_conversation(message.get("conversation"))
     except (asyncio.TimeoutError, TypeError, ValueError, AttributeError, websockets.ConnectionClosed):
         await websocket.close(code=1008, reason="Invalid session lookup")
         return
-    process = await asyncio.create_subprocess_exec(
-        sys.executable, str(THREAD_SESSION), provider, "--conversation=" + conversation, "--locate",
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
+    returncode, output, _ = await run_thread_session(provider, "--conversation=" + conversation, "--locate",
+                                                     timeout=LOCATE_TIMEOUT)
     try:
-        output, _ = await asyncio.wait_for(process.communicate(), LOCATE_TIMEOUT)
-    except asyncio.TimeoutError:
-        output = b""
-    finally:
-        if process.returncode is None:
-            process.kill()
-            await process.wait()
-    try:
-        if process.returncode != 0:
+        if returncode != 0:
             raise ValueError("Session lookup failed")
         location = json.loads(output)
     except ValueError:

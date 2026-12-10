@@ -55,9 +55,13 @@ def read_session(path):
         return None
 
 
+def partial_path(path):
+    return path.with_name(path.name + ".part")
+
+
 def write_session(path, session_id):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".part")
+    temporary = partial_path(path)
     temporary.write_text(session_id + "\n")
     os.replace(temporary, path)
 

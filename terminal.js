@@ -530,12 +530,16 @@ function createTerminal(provider) {
         closeBtn.style.color = '';
     }
 
+    function setEnabled(button, enabled) {
+        button.disabled = !enabled;
+        button.style.opacity = enabled ? '' : '0.4';
+        button.style.cursor = enabled ? 'pointer' : 'default';
+    }
+
     function refreshCloseButton() {
         var disabled = threaded && !(current && current.term);
         if (closeArmedSlot && (disabled || closeArmedSlot !== current)) disarmClose();
-        closeBtn.disabled = disabled;
-        closeBtn.style.opacity = disabled ? '0.4' : '';
-        closeBtn.style.cursor = disabled ? 'default' : 'pointer';
+        setEnabled(closeBtn, !disabled);
     }
 
     function closeCurrentSession() {
