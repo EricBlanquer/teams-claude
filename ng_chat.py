@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -26,6 +27,7 @@ MAX_TITLE_LENGTH = 200
 MAX_UNREAD = 100000
 URL_PLACEHOLDER = "'__NG_CHAT_URL__'"
 TEAMS_HOST = "teams.cloud.microsoft"
+TEAMS_ORIGIN = "https://" + TEAMS_HOST
 PAGE_WAIT_SECONDS = 600
 PAGE_POLL_SECONDS = 1
 FETCH_TIMEOUT_SECONDS = 15
@@ -33,6 +35,9 @@ MAX_MESSAGE_SIZE = 64 * 1024 * 1024
 FRAME_BLOCKING_HEADER = "x-frame-options"
 CONTENT_SECURITY_POLICY = "content-security-policy"
 FRAME_ANCESTORS = "frame-ancestors"
+CHAT_FRAMING_POLICY = f"{FRAME_ANCESTORS} 'self' {TEAMS_ORIGIN}"
+FRAME_OWNER_GROUP = "teams-ng-chat-frame-owner"
+CHAT_FRAME_CHECK = "function() { return Boolean(window.__teamsNgChat && window.__teamsNgChat.ownsFrame(this)); }"
 UNFORWARDED_RESPONSE_HEADERS = {"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"}
 UNFORWARDED_REQUEST_HEADERS = {"cookie", "accept-encoding", "host", "connection"}
 FAILED_LOAD_REASON = "ConnectionFailed"
@@ -86,6 +91,7 @@ def framable_headers(headers):
             if not value:
                 continue
         kept.append({"name": name, "value": value})
+    kept.append({"name": CONTENT_SECURITY_POLICY, "value": CHAT_FRAMING_POLICY})
     return kept
 
 
@@ -167,10 +173,28 @@ async def inject(page, script):
         log("myIstra NG chat injected")
 
 
+async def shown_by_chat(page, frame_id, group):
+    try:
+        owner = await page.call("DOM.getFrameOwner", {"frameId": frame_id})
+        element = await page.call("DOM.resolveNode", {"backendNodeId": owner["backendNodeId"], "objectGroup": group})
+        check = await page.call("Runtime.callFunctionOn", {
+            "objectId": element["object"]["objectId"],
+            "functionDeclaration": CHAT_FRAME_CHECK,
+            "returnByValue": True,
+        })
+        return check["result"].get("value") is True
+    except CdpError:
+        return False
+    finally:
+        with contextlib.suppress(CdpError):
+            await page.call("Runtime.releaseObjectGroup", {"objectGroup": group})
+
+
 async def serve_document(page, url, paused):
     request = paused["request"]
     request_id = paused["requestId"]
-    if not entry_document(request["url"], url):
+    group = f"{FRAME_OWNER_GROUP}-{request_id}"
+    if not entry_document(request["url"], url) or not await shown_by_chat(page, paused.get("frameId", ""), group):
         await page.call("Fetch.continueRequest", {"requestId": request_id})
         return
     try:

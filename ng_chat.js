@@ -215,6 +215,7 @@
         open: function() { setOpen(true); },
         close: function() { setOpen(false); },
         isOpen: function() { return Boolean(opened); },
+        ownsFrame: function(element) { return element === frame; },
         update: update,
         uninstall: uninstall,
     };

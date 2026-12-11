@@ -91,6 +91,7 @@ class NgChatTest(unittest.TestCase):
             {"name": "Content-Security-Policy", "value": "script-src 'self'; worker-src 'self' blob:"},
             {"name": "Set-Cookie", "value": "X_BACKEND=1"},
             {"name": "Cross-Origin-Resource-Policy", "value": "cross-origin"},
+            {"name": "content-security-policy", "value": "frame-ancestors 'self' https://teams.cloud.microsoft"},
         ])
 
     def test_the_document_is_fetched_without_cookies_redirects_or_compression(self):
@@ -122,10 +123,11 @@ class NgChatTest(unittest.TestCase):
 
         async def page(websocket, path):
             async def answer(expected):
+                method, response = expected if isinstance(expected, tuple) else (expected, {"result": {}})
                 message = json.loads(await websocket.recv())
                 received.append(message)
-                self.assertEqual(message["method"], expected)
-                await websocket.send(json.dumps({"id": message["id"], "result": {}}))
+                self.assertEqual(message["method"], method)
+                await websocket.send(json.dumps({"id": message["id"], **response}))
 
             for expected in ("Page.enable", "Fetch.enable", "Target.setAutoAttach", "Runtime.evaluate"):
                 await answer(expected)
@@ -142,26 +144,41 @@ class NgChatTest(unittest.TestCase):
         asyncio.run(scenario())
         return received
 
+    def frame_check(self, shown):
+        return [
+            ("DOM.getFrameOwner", {"result": {"backendNodeId": 7}}),
+            ("DOM.resolveNode", {"result": {"object": {"objectId": "owner-1"}}}),
+            ("Runtime.callFunctionOn", {"result": {"result": {"type": "boolean", "value": shown}}}),
+            "Runtime.releaseObjectGroup",
+        ]
+
     def test_the_chat_page_is_served_without_its_framing_restrictions_and_reinjected_after_reloads(self):
         app = ng_chat.app_url(self.origin + "/")
         paused = {"method": "Fetch.requestPaused", "params": {
             "requestId": "interception-1",
+            "frameId": "chat-frame",
             "request": {"url": self.origin + "/", "headers": {"Cookie": "SESSION=secret"}},
         }}
         other = {"method": "Fetch.requestPaused", "params": {
             "requestId": "interception-2",
+            "frameId": "chat-frame",
             "request": {"url": self.origin + "/sso-gateway/google/login", "headers": {}},
         }}
         reload = {"method": "Page.loadEventFired", "params": {}}
         received = self.serve_page(app, [
-            (paused, ["Fetch.fulfillRequest"]),
+            (paused, self.frame_check(True) + ["Fetch.fulfillRequest"]),
             (other, ["Fetch.continueRequest"]),
             (reload, ["Runtime.evaluate"]),
         ])
         enable = received[1]["params"]["patterns"]
         self.assertEqual(enable, [{"urlPattern": self.origin + "/*", "resourceType": "Document", "requestStage": "Request"}])
         self.assertIn(json.dumps(app), received[3]["params"]["expression"])
-        fulfill = received[4]["params"]
+        self.assertEqual(received[4]["params"], {"frameId": "chat-frame"})
+        self.assertEqual(received[5]["params"], {"backendNodeId": 7, "objectGroup": "teams-ng-chat-frame-owner-interception-1"})
+        self.assertEqual(received[6]["params"]["objectId"], "owner-1")
+        self.assertEqual(received[6]["params"]["functionDeclaration"], ng_chat.CHAT_FRAME_CHECK)
+        self.assertEqual(received[7]["params"], {"objectGroup": "teams-ng-chat-frame-owner-interception-1"})
+        fulfill = received[8]["params"]
         self.assertEqual(fulfill["requestId"], "interception-1")
         self.assertEqual(fulfill["responseCode"], 200)
         self.assertEqual(base64.b64decode(fulfill["body"]), DOCUMENT)
@@ -169,14 +186,36 @@ class NgChatTest(unittest.TestCase):
         self.assertNotIn("x-frame-options", names)
         self.assertNotIn("content-length", names)
         self.assertIn({"name": "Content-Security-Policy", "value": "script-src 'self'; worker-src 'self' blob:"}, fulfill["responseHeaders"])
-        self.assertEqual(received[5]["params"], {"requestId": "interception-2"})
-        self.assertEqual(received[6]["params"]["expression"], received[3]["params"]["expression"])
+        self.assertIn({"name": "content-security-policy", "value": ng_chat.CHAT_FRAMING_POLICY}, fulfill["responseHeaders"])
+        self.assertEqual(received[9]["params"], {"requestId": "interception-2"})
+        self.assertEqual(received[10]["params"]["expression"], received[3]["params"]["expression"])
+
+    def test_the_chat_page_keeps_its_framing_restrictions_in_any_other_frame(self):
+        app = ng_chat.app_url(self.origin + "/")
+
+        def paused(request_id):
+            return {"method": "Fetch.requestPaused", "params": {
+                "requestId": request_id,
+                "frameId": "other-frame",
+                "request": {"url": self.origin + "/", "headers": {}},
+            }}
+
+        unowned = [("DOM.getFrameOwner", {"error": {"code": -32000, "message": "Frame with the given id does not belong to the target."}}), "Runtime.releaseObjectGroup"]
+        received = self.serve_page(app, [
+            (paused("interception-1"), self.frame_check(False) + ["Fetch.continueRequest"]),
+            (paused("interception-2"), unowned + ["Fetch.continueRequest"]),
+        ])
+        self.assertEqual(received[8]["params"], {"requestId": "interception-1"})
+        self.assertEqual(received[9]["params"], {"frameId": "other-frame"})
+        self.assertEqual(received[10]["params"], {"objectGroup": "teams-ng-chat-frame-owner-interception-2"})
+        self.assertEqual(received[11]["params"], {"requestId": "interception-2"})
+        self.assertEqual(len(self.server.requests), 0)
 
     def test_a_chat_page_that_cannot_be_reached_fails_its_load_instead_of_staying_paused(self):
         origin = f"http://127.0.0.1:{unused_port()}"
-        paused = {"method": "Fetch.requestPaused", "params": {"requestId": "interception-1", "request": {"url": origin + "/", "headers": {}}}}
-        received = self.serve_page(ng_chat.app_url(origin), [(paused, ["Fetch.failRequest"])])
-        self.assertEqual(received[4]["params"], {"requestId": "interception-1", "errorReason": "ConnectionFailed"})
+        paused = {"method": "Fetch.requestPaused", "params": {"requestId": "interception-1", "frameId": "chat-frame", "request": {"url": origin + "/", "headers": {}}}}
+        received = self.serve_page(ng_chat.app_url(origin), [(paused, self.frame_check(True) + ["Fetch.failRequest"])])
+        self.assertEqual(received[8]["params"], {"requestId": "interception-1", "errorReason": "ConnectionFailed"})
 
     def test_the_chat_frame_reports_its_unread_count_and_title_to_teams(self):
         app = ng_chat.app_url(self.origin + "/")
