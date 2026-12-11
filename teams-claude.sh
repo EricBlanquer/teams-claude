@@ -103,6 +103,13 @@ $TEAMS_CMD &>/dev/null &
 TEAMS_PID=$!
 echo "Teams launched (PID $TEAMS_PID), injection will happen in background..."
 
+# Show the myIstra NG chat in Teams: ng_chat.py waits for the Teams page, then stays
+# connected to serve the chat page without the header that forbids framing it
+mkdir -p "$HOME/.cache/teams-claude"
+pkill -f "^python3 $SCRIPT_DIR/ng_chat.py( |$)" 2>/dev/null
+nohup python3 "$SCRIPT_DIR/ng_chat.py" --port "$DEBUG_PORT" \
+    >> "$HOME/.cache/teams-claude/ng-chat.log" 2>&1 < /dev/null &
+
 # Prepare the Codex prompt and launcher used inside the PTY. Inline configuration
 # overrides the user's regular Chrome MCP so this session controls Teams on port 9333.
 TEAMS_PROMPT=$(<"$SCRIPT_DIR/teams-codex.md")
