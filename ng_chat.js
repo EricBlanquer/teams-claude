@@ -24,6 +24,7 @@
     var TEAMS_UNREAD_PREFIX = /^\(\d+\)\s*/;
     var REQUEST_BINDING = '__teamsNgChatRequest';
     var NOTIFICATION_TAG_PREFIX = 'teams-ng-chat-';
+    var SILENT_NOTIFICATION_TYPE = 'ng-chat';
     var LINE_BREAKS = /[\r\n]+/;
     var FRAME_PERMISSIONS = 'microphone; camera; autoplay; clipboard-read; clipboard-write; display-capture; fullscreen';
     var SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
@@ -191,7 +192,11 @@
     function notify(message) {
         if (message.conversation && opened && document.hasFocus()) return;
         var lines = message.title.split(LINE_BREAKS);
-        var options = {body: lines.slice(1).concat(message.body ? [message.body] : []).join('\n')};
+        var options = {
+            body: lines.slice(1).concat(message.body ? [message.body] : []).join('\n'),
+            silent: true,
+            type: SILENT_NOTIFICATION_TYPE,
+        };
         if (message.icon) options.icon = message.icon;
         if (message.tag) {
             options.tag = NOTIFICATION_TAG_PREFIX + message.tag;

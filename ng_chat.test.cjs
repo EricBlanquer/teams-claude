@@ -326,12 +326,12 @@ test('the button shows the number of unread NG conversations', () => {
     assert.equal(env.ng().getAttribute('aria-label'), 'myIstra NG');
 });
 
-test('an NG notification shows in Teams and its click shows the chat with its conversation', () => {
+test('an NG notification shows in Teams without sound and its click shows the chat with its conversation', () => {
     const env = environment();
     env.context.__teamsNgChat.notify({id: 1, title: 'Nicolas Coevoet', body: 'hello', icon: 'data:image/png;base64,AA==', tag: 'conversation-723', conversation: '723'});
     const [shown] = env.notifications;
     assert.equal(shown.title, 'Nicolas Coevoet');
-    assert.deepEqual({...shown.options}, {body: 'hello', icon: 'data:image/png;base64,AA==', tag: 'teams-ng-chat-conversation-723', renotify: true});
+    assert.deepEqual({...shown.options}, {body: 'hello', silent: true, type: 'ng-chat', icon: 'data:image/png;base64,AA==', tag: 'teams-ng-chat-conversation-723', renotify: true});
     shown.onclick();
     assert.equal(env.page.windowFocused, 1);
     assert.equal(env.isOpen(), true);
@@ -344,7 +344,7 @@ test('a call notification of NG keeps its lines and opens the chat without askin
     env.context.__teamsNgChat.notify({id: 1, title: 'Incoming call\rAlice', body: '', icon: '', tag: '', conversation: null});
     const [shown] = env.notifications;
     assert.equal(shown.title, 'Incoming call');
-    assert.deepEqual({...shown.options}, {body: 'Alice'});
+    assert.deepEqual({...shown.options}, {body: 'Alice', silent: true, type: 'ng-chat'});
     env.click(env.chat.button);
     shown.onclick();
     assert.equal(env.isOpen(), true);
