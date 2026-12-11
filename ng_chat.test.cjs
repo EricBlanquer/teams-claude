@@ -193,8 +193,9 @@ test('the button follows the more apps button in the rail and the chat loads hid
     assert.equal(env.more.nextElementSibling, item);
     assert.equal(env.ng().getAttribute('aria-label'), 'myIstra NG');
     assert.equal(env.ng().getAttribute('aria-pressed'), 'false');
-    const frame = env.view().children[0];
+    const frame = env.view().children.find(child => child.tagName === 'IFRAME');
     assert.equal(frame.src, 'https://ng.example.test/');
+    assert.equal(frame.parentNode, env.view());
     assert.match(frame.getAttribute('allow'), /microphone/);
     assert.equal(env.view().parentNode, env.document.body);
     assert.equal(env.view().style.left, '68px');
@@ -208,7 +209,7 @@ test('the button shows the chat over the Teams content and hides it again', () =
     env.click(env.ng().children[0]);
     assert.equal(env.isOpen(), true);
     assert.equal(env.ng().getAttribute('aria-pressed'), 'true');
-    assert.equal(env.document.activeElement, env.view().children[0]);
+    assert.equal(env.document.activeElement.tagName, 'IFRAME');
     env.click(env.ng());
     assert.equal(env.isOpen(), false);
     assert.equal(env.ng().getAttribute('aria-pressed'), 'false');
@@ -222,6 +223,43 @@ test('any other rail button gives the Teams content back', () => {
     env.click(env.chat.button);
     assert.equal(env.isOpen(), false);
     assert.equal(env.ng().getAttribute('aria-pressed'), 'false');
+});
+
+test('a failed chat load is explained and can be retried without leaving NG', () => {
+    const env = environment();
+    env.click(env.ng());
+    env.context.__teamsNgChat.loadError('HTTP 404');
+    const status = env.document.getElementById('teams-ng-chat-load-error');
+    assert.match(status.textContent, /HTTP 404/);
+    assert.match(status.textContent, /https:\/\/ng.example.test\//);
+    assert.equal(status.hasAttribute('hidden'), false);
+    const frame = env.view().children.find(child => child.tagName === 'IFRAME');
+    frame.src = 'about:blank';
+    env.click(env.document.getElementById('teams-ng-chat-reload'));
+    assert.equal(frame.src, 'https://ng.example.test/');
+    assert.equal(status.hasAttribute('hidden'), true);
+    assert.equal(env.isOpen(), true);
+    env.context.__teamsNgChat.loadError('Connection failed');
+    env.context.__teamsNgChat.loadError(null);
+    assert.equal(status.hasAttribute('hidden'), true);
+});
+
+test('the window button requests the configured chat in a separate window and reports failures', () => {
+    const env = environment();
+    env.click(env.ng());
+    const button = env.document.getElementById('teams-ng-chat-open-window');
+    env.click(button);
+    assert.equal(env.page.requests.at(-1).openWindow, true);
+    assert.equal(button.disabled, true);
+    assert.equal(env.isOpen(), true);
+    env.context.__teamsNgChat.windowOpened(false);
+    assert.equal(button.disabled, false);
+    const error = env.document.getElementById('teams-ng-chat-window-error');
+    assert.equal(error.hasAttribute('hidden'), false);
+    env.click(button);
+    env.context.__teamsNgChat.windowOpened(true);
+    assert.equal(button.disabled, false);
+    assert.equal(error.hasAttribute('hidden'), true);
 });
 
 test('a Teams app opened without the rail, such as by its shortcut, gives the Teams content back', () => {

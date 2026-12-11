@@ -12,6 +12,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -27,6 +28,7 @@ REPORT_BINDING = "__teamsNgChatReport"
 REQUEST_BINDING = "__teamsNgChatRequest"
 SHOW_CONVERSATION = "__teamsNgChatShowConversation"
 SET_SHOWN = "__teamsNgChatSetShown"
+OPEN_WINDOW = "openWindow"
 MAX_TITLE_LENGTH = 200
 MAX_BODY_LENGTH = 1000
 MAX_TAG_LENGTH = 100
@@ -195,6 +197,8 @@ def chat_report(payload):
 def page_request(payload):
     request = json.loads(payload)
     if isinstance(request, dict):
+        if request.get(OPEN_WINDOW) is True:
+            return OPEN_WINDOW, True
         if type(request.get("shown")) is bool:
             return SET_SHOWN, request["shown"]
         conversation = conversation_id(request.get("conversation"))
@@ -258,6 +262,10 @@ async def inject(page, script):
         log("myIstra NG chat injected")
 
 
+async def update_view(page, method, argument):
+    await page.call("Runtime.evaluate", {"expression": f"window.__teamsNgChat && window.__teamsNgChat.{method}({json.dumps(argument)})"})
+
+
 async def shown_by_chat(page, frame_id, group):
     try:
         owner = await page.call("DOM.getFrameOwner", {"frameId": frame_id})
@@ -287,6 +295,7 @@ async def serve_document(page, url, paused):
     except (OSError, http.client.HTTPException) as ex:
         log(f"Could not load {request['url']}: {ex}")
         await page.call("Fetch.failRequest", {"requestId": request_id, "errorReason": FAILED_LOAD_REASON})
+        await update_view(page, "loadError", "Connection failed")
         return
     await page.call("Fetch.fulfillRequest", {
         "requestId": request_id,
@@ -295,6 +304,7 @@ async def serve_document(page, url, paused):
         "body": base64.b64encode(body).decode("ascii"),
     })
     log(f"Served {request['url']} ({status}) without its frame restrictions")
+    await update_view(page, "loadError", f"HTTP {status}" if status >= 400 else None)
 
 
 async def add_frame_watcher(page, session_id, script):
@@ -325,6 +335,7 @@ async def watch_running_chat(page, session_id, script):
 class ChatFrames:
     def __init__(self, page, url, script):
         self.page = page
+        self.url = url
         self.origin = origin(url)
         self.script = script
         self.sessions = {}
@@ -395,10 +406,18 @@ class ChatFrames:
         if method is None:
             await self.call_chat(session_id, context_id, SET_SHOWN, self.shown)
         else:
-            await self.page.call("Runtime.evaluate", {"expression": f"window.__teamsNgChat && window.__teamsNgChat.{method}({json.dumps(argument)})"})
+            await update_view(self.page, method, argument)
 
     async def request(self, payload):
         function, argument = page_request(payload)
+        if function == OPEN_WINDOW:
+            try:
+                opened = await asyncio.to_thread(webbrowser.open, self.url, new=1)
+            except (OSError, webbrowser.Error) as ex:
+                log(f"Could not open the myIstra NG browser window: {ex}")
+                opened = False
+            await update_view(self.page, "windowOpened", opened)
+            return
         if function == SET_SHOWN:
             self.shown = argument
         for session_id, context_id in list(self.contexts.items()):

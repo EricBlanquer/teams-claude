@@ -9,6 +9,11 @@
     var BADGE_ID = 'teams-ng-chat-badge';
     var VIEW_ID = 'teams-ng-chat-view';
     var STYLE_ID = 'teams-ng-chat-style';
+    var TOOLBAR_ID = 'teams-ng-chat-toolbar';
+    var OPEN_WINDOW_ID = 'teams-ng-chat-open-window';
+    var RELOAD_ID = 'teams-ng-chat-reload';
+    var LOAD_ERROR_ID = 'teams-ng-chat-load-error';
+    var WINDOW_ERROR_ID = 'teams-ng-chat-window-error';
     var OPEN_ATTRIBUTE = 'data-teams-ng-chat-open';
     var RAIL_SELECTOR = '[data-tid="app-bar-wrapper"]';
     var RAIL_END_SELECTOR = '[data-tid="app-bar-overflow"]';
@@ -48,9 +53,19 @@
             '--colorNeutralForeground3BrandSelected:var(--colorNeutralForeground3);}',
         OPEN_SELECTOR + ' ' + RAIL_SELECTION_INDICATOR_SELECTOR + '{visibility:hidden !important;}',
         TERMINAL_TOGGLES.map(function(toggle) { return OPEN_SELECTOR + ' ' + toggle; }).join(',') + '{display:none !important;}',
-        '#' + VIEW_ID + '{position:fixed;right:0;bottom:0;z-index:10;visibility:hidden;}',
+        '#' + VIEW_ID + '{position:fixed;right:0;bottom:0;z-index:10;visibility:hidden;display:flex;flex-direction:column;' +
+            'background:var(--colorNeutralBackground1,#1f1f1f);color:var(--colorNeutralForeground1,#fff);font:14px "Segoe UI",sans-serif;}',
         OPEN_SELECTOR + ' #' + VIEW_ID + '{visibility:visible;}',
-        '#' + VIEW_ID + ' iframe{display:block;width:100%;height:100%;border:0;}',
+        '#' + VIEW_ID + ' iframe{display:block;flex:1;min-height:0;width:100%;border:0;}',
+        '#' + TOOLBAR_ID + '{display:flex;align-items:center;gap:12px;padding:8px 16px;flex-shrink:0;border-bottom:1px solid var(--colorNeutralStroke1,#666);}',
+        '#' + TOOLBAR_ID + ' strong{margin-right:auto;}',
+        '#' + TOOLBAR_ID + ' button{padding:6px 12px;border:1px solid var(--colorNeutralStroke1,#666);border-radius:4px;' +
+            'background:var(--colorNeutralBackground1,#1f1f1f);color:var(--colorNeutralForeground1,#fff);font:inherit;cursor:pointer;}',
+        '#' + TOOLBAR_ID + ' button:hover{background:var(--colorNeutralBackground1Hover,#383838);}',
+        '#' + TOOLBAR_ID + ' button:focus-visible{outline:2px solid var(--colorStrokeFocus2,#a6a7ff);outline-offset:2px;}',
+        '#' + TOOLBAR_ID + ' button:disabled{color:var(--colorNeutralForegroundDisabled,#aaa);background:var(--colorNeutralBackgroundDisabled,#333);cursor:default;}',
+        '#' + LOAD_ERROR_ID + '{padding:24px;overflow-wrap:anywhere;}',
+        '#' + VIEW_ID + ' [hidden]{display:none;}',
     ].join('\n');
     var opened = null;
     var chatTitle = null;
@@ -90,11 +105,58 @@
 
     var view = document.createElement('div');
     view.id = VIEW_ID;
+    var toolbar = document.createElement('div');
+    toolbar.id = TOOLBAR_ID;
+    var title = document.createElement('strong');
+    title.textContent = LABEL;
+    var windowError = document.createElement('span');
+    windowError.id = WINDOW_ERROR_ID;
+    windowError.setAttribute('role', 'status');
+    windowError.setAttribute('hidden', '');
+    windowError.textContent = 'Could not open the browser window. Try again.';
+    var reloadButton = document.createElement('button');
+    reloadButton.id = RELOAD_ID;
+    reloadButton.type = 'button';
+    reloadButton.textContent = 'Reload';
+    var openWindowButton = document.createElement('button');
+    openWindowButton.id = OPEN_WINDOW_ID;
+    openWindowButton.type = 'button';
+    openWindowButton.textContent = 'Open in window';
+    openWindowButton.title = 'Open myIstra NG in a new browser window';
+    toolbar.append(title, windowError, reloadButton, openWindowButton);
+    var loadError = document.createElement('div');
+    loadError.id = LOAD_ERROR_ID;
+    loadError.setAttribute('role', 'alert');
+    loadError.setAttribute('hidden', '');
     var frame = document.createElement('iframe');
     frame.title = LABEL;
     frame.setAttribute('allow', FRAME_PERMISSIONS);
     frame.src = APP_URL;
-    view.append(frame);
+    view.append(toolbar, loadError, frame);
+
+    function showLoadError(error) {
+        loadError.textContent = error ? 'Could not load ' + LABEL + ' at ' + APP_URL + ' (' + error + '). Use Reload to try again.' : '';
+        if (error) loadError.removeAttribute('hidden');
+        else loadError.setAttribute('hidden', '');
+    }
+
+    function windowOpened(success) {
+        openWindowButton.disabled = false;
+        if (success) windowError.setAttribute('hidden', '');
+        else windowError.removeAttribute('hidden');
+    }
+
+    reloadButton.addEventListener('click', function() {
+        showLoadError(null);
+        frame.remove();
+        frame.src = APP_URL;
+        view.append(frame);
+    });
+    openWindowButton.addEventListener('click', function() {
+        openWindowButton.disabled = true;
+        windowError.setAttribute('hidden', '');
+        request({openWindow: true});
+    });
 
     function displayedConversationId() {
         var read = window[DISPLAYED_CONVERSATION];
@@ -272,6 +334,8 @@
         close: function() { setOpen(false); },
         isOpen: function() { return Boolean(opened); },
         ownsFrame: function(element) { return element === frame; },
+        loadError: showLoadError,
+        windowOpened: windowOpened,
         update: update,
         notify: notify,
         closeNotification: closeNotification,

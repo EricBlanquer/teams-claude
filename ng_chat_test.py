@@ -169,7 +169,7 @@ class NgChatTest(unittest.TestCase):
         }}
         reload = {"method": "Page.loadEventFired", "params": {}}
         received, startup = self.serve_page(app, [
-            (paused, self.frame_check(True) + ["Fetch.fulfillRequest"]),
+            (paused, self.frame_check(True) + ["Fetch.fulfillRequest", "Runtime.evaluate"]),
             (other, ["Fetch.continueRequest"]),
             (reload, ["Runtime.evaluate"]),
         ])
@@ -190,8 +190,9 @@ class NgChatTest(unittest.TestCase):
         self.assertNotIn("content-length", names)
         self.assertIn({"name": "Content-Security-Policy", "value": "script-src 'self'; worker-src 'self' blob:"}, fulfill["responseHeaders"])
         self.assertIn({"name": "content-security-policy", "value": ng_chat.CHAT_FRAMING_POLICY}, fulfill["responseHeaders"])
-        self.assertEqual(received[5]["params"], {"requestId": "interception-2"})
-        self.assertEqual(received[6]["params"]["expression"], startup[4]["params"]["expression"])
+        self.assertIn("loadError(null)", received[5]["params"]["expression"])
+        self.assertEqual(received[6]["params"], {"requestId": "interception-2"})
+        self.assertEqual(received[7]["params"]["expression"], startup[4]["params"]["expression"])
 
     def test_the_chat_page_keeps_its_framing_restrictions_in_any_other_frame(self):
         app = ng_chat.app_url(self.origin + "/")
@@ -217,8 +218,35 @@ class NgChatTest(unittest.TestCase):
     def test_a_chat_page_that_cannot_be_reached_fails_its_load_instead_of_staying_paused(self):
         origin = f"http://127.0.0.1:{unused_port()}"
         paused = {"method": "Fetch.requestPaused", "params": {"requestId": "interception-1", "frameId": "chat-frame", "request": {"url": origin + "/", "headers": {}}}}
-        received, _ = self.serve_page(ng_chat.app_url(origin), [(paused, self.frame_check(True) + ["Fetch.failRequest"])])
+        received, _ = self.serve_page(ng_chat.app_url(origin), [(paused, self.frame_check(True) + ["Fetch.failRequest", "Runtime.evaluate"])])
         self.assertEqual(received[4]["params"], {"requestId": "interception-1", "errorReason": "ConnectionFailed"})
+        self.assertIn('loadError("Connection failed")', received[5]["params"]["expression"])
+
+    def test_http_errors_are_reported_to_the_ng_view_and_a_success_clears_them(self):
+        for path, error in (("/missing", '"HTTP 404"'), ("/", "null")):
+            app = self.origin + path
+            paused = {"method": "Fetch.requestPaused", "params": {
+                "requestId": "load", "frameId": "chat-frame", "request": {"url": app, "headers": {}},
+            }}
+            received, _ = self.serve_page(app, [(paused, self.frame_check(True) + ["Fetch.fulfillRequest", "Runtime.evaluate"])])
+            self.assertIn(f"loadError({error})", received[5]["params"]["expression"])
+
+    def test_opening_a_window_uses_only_the_configured_url_and_reports_the_result(self):
+        for opened in (True, False):
+            with mock.patch("ng_chat.webbrowser.open", return_value=opened) as browser:
+                received, _ = self.serve_page(self.origin + "/", [
+                    (self.binding(ng_chat.REQUEST_BINDING, {"openWindow": True, "url": "https://untrusted.test/"}), ["Runtime.evaluate"]),
+                    (self.binding(ng_chat.REQUEST_BINDING, {"openWindow": True}, "other-frame"), []),
+                ])
+                browser.assert_called_once_with(self.origin + "/", new=1)
+                self.assertIn(f"windowOpened({json.dumps(opened)})", received[0]["params"]["expression"])
+
+    def test_a_browser_launch_error_is_reported_without_stopping_the_chat(self):
+        with mock.patch("ng_chat.webbrowser.open", side_effect=OSError("No browser")):
+            received, _ = self.serve_page(self.origin + "/", [
+                (self.binding(ng_chat.REQUEST_BINDING, {"openWindow": True}), ["Runtime.evaluate"]),
+            ])
+        self.assertIn("windowOpened(false)", received[0]["params"]["expression"])
 
     def attach(self, session, target, url="", waiting=True):
         return {"method": "Target.attachedToTarget", "params": {
@@ -428,7 +456,8 @@ class NgChatTest(unittest.TestCase):
     def test_only_a_valid_request_of_the_teams_page_reaches_the_chat(self):
         self.assertEqual(ng_chat.page_request('{"conversation": "723"}'), (ng_chat.SHOW_CONVERSATION, "723"))
         self.assertEqual(ng_chat.page_request('{"shown": true}'), (ng_chat.SET_SHOWN, True))
-        for invalid in ('{"conversation": "7 23"}', '{"conversation": 723}', '{"shown": 1}', "[]", "{}", "nope"):
+        self.assertEqual(ng_chat.page_request('{"openWindow": true}'), (ng_chat.OPEN_WINDOW, True))
+        for invalid in ('{"conversation": "7 23"}', '{"conversation": 723}', '{"shown": 1}', '{"openWindow": 1}', '{"openWindow": false}', "[]", "{}", "nope"):
             with self.assertRaises(ValueError, msg=invalid):
                 ng_chat.page_request(invalid)
 
