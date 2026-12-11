@@ -7,6 +7,7 @@ import contextlib
 import http.client
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -22,10 +23,20 @@ URL_VARIABLE = "TEAMS_CLAUDE_NG_URL"
 DEBUG_PORT = 9333
 PAGE_SCRIPT = Path(__file__).with_name("ng_chat.js")
 FRAME_SCRIPT = Path(__file__).with_name("ng_chat_frame.js")
-STATE_BINDING = "__teamsNgChatState"
+REPORT_BINDING = "__teamsNgChatReport"
+REQUEST_BINDING = "__teamsNgChatRequest"
+SHOW_CONVERSATION = "__teamsNgChatShowConversation"
+SET_SHOWN = "__teamsNgChatSetShown"
 MAX_TITLE_LENGTH = 200
+MAX_BODY_LENGTH = 1000
+MAX_TAG_LENGTH = 100
+MAX_ICON_LENGTH = 512 * 1024
 MAX_UNREAD = 100000
+MAX_NOTIFICATION_ID = 2 ** 31
+ICON_PREFIXES = tuple(f"data:image/{kind};base64," for kind in ("png", "jpeg", "gif", "webp"))
+CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 URL_PLACEHOLDER = "'__NG_CHAT_URL__'"
+ORIGIN_PLACEHOLDER = "'__NG_CHAT_ORIGIN__'"
 TEAMS_HOST = "teams.cloud.microsoft"
 TEAMS_ORIGIN = "https://" + TEAMS_HOST
 PAGE_WAIT_SECONDS = 600
@@ -41,11 +52,17 @@ CHAT_FRAME_CHECK = "function() { return Boolean(window.__teamsNgChat && window._
 UNFORWARDED_RESPONSE_HEADERS = {"content-length", "content-encoding", "transfer-encoding", "connection", "keep-alive"}
 UNFORWARDED_REQUEST_HEADERS = {"cookie", "accept-encoding", "host", "connection"}
 FAILED_LOAD_REASON = "ConnectionFailed"
+GONE_SESSION_CODE = -32001
+PAGE_EVENTS = {"Fetch.requestPaused", "Page.loadEventFired"}
+FRAME_DOMAINS_ENABLE = ("Page.enable", "Runtime.enable")
+FRAME_DOMAINS_DISABLE = ("Runtime.disable", "Page.disable")
 BACKGROUND_TASKS = set()
 
 
 class CdpError(Exception):
-    pass
+    def __init__(self, message, code):
+        super().__init__(f"{message} ({code})")
+        self.code = code
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -113,16 +130,77 @@ def page_script(url):
     return PAGE_SCRIPT.read_text(encoding="utf-8").replace(URL_PLACEHOLDER, json.dumps(url))
 
 
-def chat_state(payload):
-    state = json.loads(payload)
-    if not isinstance(state, dict):
-        raise ValueError("The chat state is not an object")
-    unread = state.get("unread")
-    title = state.get("title")
+def frame_script(url):
+    return FRAME_SCRIPT.read_text(encoding="utf-8").replace(ORIGIN_PLACEHOLDER, json.dumps(origin(url)))
+
+
+def bounded_number(value, limit):
+    return value if type(value) is int and 0 <= value < limit else None
+
+
+def bounded_text(value, limit):
+    return value[:limit] if isinstance(value, str) else None
+
+
+def notification_id(report):
+    number = bounded_number(report.get("id"), MAX_NOTIFICATION_ID)
+    if number is None:
+        raise ValueError("The chat notification has no valid id")
+    return number
+
+
+def conversation_id(value):
+    return value if isinstance(value, str) and CONVERSATION_ID.fullmatch(value) else None
+
+
+def chat_state(report):
+    return {"unread": bounded_number(report.get("unread"), MAX_UNREAD), "title": bounded_text(report.get("title"), MAX_TITLE_LENGTH)}
+
+
+def chat_notification(report):
+    title = bounded_text(report.get("title"), MAX_TITLE_LENGTH)
+    if not title:
+        raise ValueError("The chat notification has no title")
+    icon = report.get("icon")
     return {
-        "unread": unread if type(unread) is int and 0 <= unread < MAX_UNREAD else None,
-        "title": title[:MAX_TITLE_LENGTH] if isinstance(title, str) else None,
+        "id": notification_id(report),
+        "title": title,
+        "body": bounded_text(report.get("body"), MAX_BODY_LENGTH) or "",
+        "icon": icon if isinstance(icon, str) and len(icon) <= MAX_ICON_LENGTH and icon.startswith(ICON_PREFIXES) else "",
+        "tag": bounded_text(report.get("tag"), MAX_TAG_LENGTH) or "",
+        "conversation": conversation_id(report.get("conversation")),
     }
+
+
+CHAT_REPORTS = {
+    "ready": (None, lambda report: None),
+    "state": ("update", chat_state),
+    "notify": ("notify", chat_notification),
+    "close": ("closeNotification", notification_id),
+}
+
+
+def chat_report(payload):
+    report = json.loads(payload)
+    if not isinstance(report, dict) or report.get("kind") not in CHAT_REPORTS:
+        raise ValueError("Unknown chat report")
+    method, read = CHAT_REPORTS[report["kind"]]
+    return method, read(report)
+
+
+def page_request(payload):
+    request = json.loads(payload)
+    if isinstance(request, dict):
+        if type(request.get("shown")) is bool:
+            return SET_SHOWN, request["shown"]
+        conversation = conversation_id(request.get("conversation"))
+        if conversation is not None:
+            return SHOW_CONVERSATION, conversation
+    raise ValueError("Unknown request from the Teams page")
+
+
+def frame_call(function, argument):
+    return f"window.{function} && window.{function}({json.dumps(argument)})"
 
 
 def keep_in_background(awaitable):
@@ -134,8 +212,11 @@ def keep_in_background(awaitable):
 
 def finish_background_task(task):
     BACKGROUND_TASKS.discard(task)
-    if not task.cancelled() and task.exception():
-        log(f"Failed: {task.exception()!r}")
+    if task.cancelled() or task.exception() is None:
+        return
+    if isinstance(task.exception(), CdpError) and task.exception().code == GONE_SESSION_CODE:
+        return
+    log(f"Failed: {task.exception()!r}")
 
 
 class Page:
@@ -159,7 +240,7 @@ class Page:
         if future is None:
             return False
         if "error" in message:
-            future.set_exception(CdpError(f"{message['error'].get('message')} ({message['error'].get('code')})"))
+            future.set_exception(CdpError(message["error"].get("message"), message["error"].get("code")))
         else:
             future.set_result(message.get("result", {}))
         return True
@@ -212,23 +293,95 @@ async def serve_document(page, url, paused):
     log(f"Served {request['url']} ({status}) without its frame restrictions")
 
 
-async def watch_chat(page, session_id, script):
-    await page.call("Runtime.addBinding", {"name": STATE_BINDING}, session_id)
+async def add_frame_watcher(page, session_id, script):
+    for method in FRAME_DOMAINS_ENABLE:
+        await page.call(method, {}, session_id)
+    await page.call("Runtime.addBinding", {"name": REPORT_BINDING}, session_id)
     await page.call("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session_id)
+
+
+async def prepare_frame(page, session_id, script):
+    try:
+        await add_frame_watcher(page, session_id, script)
+    finally:
+        await page.call("Runtime.runIfWaitingForDebugger", {}, session_id)
+
+
+async def release_frame(page, session_id):
+    await page.call("Runtime.removeBinding", {"name": REPORT_BINDING}, session_id)
+    for method in FRAME_DOMAINS_DISABLE:
+        await page.call(method, {}, session_id)
+
+
+async def watch_running_chat(page, session_id, script):
+    await add_frame_watcher(page, session_id, script)
     await page.call("Runtime.evaluate", {"expression": script}, session_id)
 
 
-async def show_chat_state(page, payload):
-    state = chat_state(payload)
-    await page.call("Runtime.evaluate", {"expression": f"window.__teamsNgChat && window.__teamsNgChat.update({json.dumps(state)})"})
+class ChatFrames:
+    def __init__(self, page, url, script):
+        self.page = page
+        self.origin = origin(url)
+        self.script = script
+        self.sessions = {}
+        self.prepared = set()
+        self.watched = set()
+        self.shown = False
+
+    def attached(self, params):
+        target = params["targetInfo"]
+        session_id = params["sessionId"]
+        self.sessions[target["targetId"]] = session_id
+        if params.get("waitingForDebugger"):
+            self.prepared.add(session_id)
+            keep_in_background(prepare_frame(self.page, session_id, self.script))
+        self.changed(target)
+
+    def changed(self, target):
+        session_id = self.sessions.get(target["targetId"])
+        url = target.get("url", "")
+        if session_id is None or session_id in self.watched or not url:
+            return
+        if origin(url) != self.origin:
+            if session_id in self.prepared:
+                self.prepared.discard(session_id)
+                keep_in_background(release_frame(self.page, session_id))
+            return
+        self.watched.add(session_id)
+        if session_id not in self.prepared:
+            keep_in_background(watch_running_chat(self.page, session_id, self.script))
+        log("Watching the myIstra NG chat frame")
+
+    def detached(self, params):
+        session_id = params["sessionId"]
+        self.watched.discard(session_id)
+        self.prepared.discard(session_id)
+        for target_id in [target_id for target_id, attached in self.sessions.items() if attached == session_id]:
+            del self.sessions[target_id]
+
+    async def report(self, session_id, payload):
+        method, argument = chat_report(payload)
+        if method is None:
+            if session_id in self.sessions.values():
+                await self.page.call("Runtime.evaluate", {"expression": frame_call(SET_SHOWN, self.shown)}, session_id)
+        elif session_id in self.watched:
+            await self.page.call("Runtime.evaluate", {"expression": f"window.__teamsNgChat && window.__teamsNgChat.{method}({json.dumps(argument)})"})
+
+    async def request(self, payload):
+        function, argument = page_request(payload)
+        if function == SET_SHOWN:
+            self.shown = argument
+        for session_id in list(self.watched):
+            await self.page.call("Runtime.evaluate", {"expression": frame_call(function, argument)}, session_id)
 
 
 async def start(page, url, script):
     await page.call("Page.enable")
     await page.call("Fetch.enable", {"patterns": [{"urlPattern": origin(url) + "/*", "resourceType": "Document", "requestStage": "Request"}]})
+    await page.call("Runtime.addBinding", {"name": REQUEST_BINDING})
     await page.call("Target.setAutoAttach", {
         "autoAttach": True,
-        "waitForDebuggerOnStart": False,
+        "waitForDebuggerOnStart": True,
         "flatten": True,
         "filter": [{"type": "iframe"}, {"exclude": True}],
     })
@@ -237,23 +390,31 @@ async def start(page, url, script):
 
 async def run(websocket_url, url):
     script = page_script(url)
-    frame_script = FRAME_SCRIPT.read_text(encoding="utf-8")
     async with websockets.connect(websocket_url, max_size=MAX_MESSAGE_SIZE) as websocket:
         page = Page(websocket)
+        frames = ChatFrames(page, url, frame_script(url))
         keep_in_background(start(page, url, script))
         async for raw in websocket:
             message = json.loads(raw)
             if page.resolve(message):
                 continue
             method = message.get("method")
+            if "sessionId" in message and method in PAGE_EVENTS:
+                continue
             if method == "Fetch.requestPaused":
                 keep_in_background(serve_document(page, url, message["params"]))
             elif method == "Page.loadEventFired":
                 keep_in_background(inject(page, script))
-            elif method == "Target.attachedToTarget" and origin(message["params"]["targetInfo"].get("url", "")) == origin(url):
-                keep_in_background(watch_chat(page, message["params"]["sessionId"], frame_script))
-            elif method == "Runtime.bindingCalled" and message["params"].get("name") == STATE_BINDING:
-                keep_in_background(show_chat_state(page, message["params"].get("payload", "")))
+            elif method == "Target.attachedToTarget":
+                frames.attached(message["params"])
+            elif method == "Target.targetInfoChanged":
+                frames.changed(message["params"]["targetInfo"])
+            elif method == "Target.detachedFromTarget":
+                frames.detached(message["params"])
+            elif method == "Runtime.bindingCalled" and "sessionId" in message and message["params"].get("name") == REPORT_BINDING:
+                keep_in_background(frames.report(message["sessionId"], message["params"].get("payload", "")))
+            elif method == "Runtime.bindingCalled" and "sessionId" not in message and message["params"].get("name") == REQUEST_BINDING:
+                keep_in_background(frames.request(message["params"].get("payload", "")))
 
 
 def teams_page(port):

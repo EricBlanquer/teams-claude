@@ -22,6 +22,9 @@
     var MAX_BADGE_COUNT = 99;
     var TEAMS_TITLE_SUFFIX = ' | Microsoft Teams';
     var TEAMS_UNREAD_PREFIX = /^\(\d+\)\s*/;
+    var REQUEST_BINDING = '__teamsNgChatRequest';
+    var NOTIFICATION_TAG_PREFIX = 'teams-ng-chat-';
+    var LINE_BREAKS = /[\r\n]+/;
     var FRAME_PERMISSIONS = 'microphone; camera; autoplay; clipboard-read; clipboard-write; display-capture; fullscreen';
     var SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
     var BUBBLE_PATH = 'M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-8l-4.5 3.5V17H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z';
@@ -49,6 +52,7 @@
     var chatTitle = null;
     var teamsTitle = document.title;
     var shownTitle = null;
+    var notifications = {};
 
     function svgElement(name, attributes) {
         var element = document.createElementNS(SVG_NAMESPACE, name);
@@ -163,6 +167,7 @@
         if (open && !wasOpen) teamsTitle = document.title;
         opened = open ? {pressed: pressedRailButton(), conversation: displayedConversationId()} : null;
         button.setAttribute('aria-pressed', String(open));
+        if (open !== wasOpen) request({shown: open});
         if (open || wasOpen) showTitle();
         if (!open) {
             document.body.removeAttribute(OPEN_ATTRIBUTE);
@@ -171,6 +176,40 @@
         place();
         document.body.setAttribute(OPEN_ATTRIBUTE, '');
         frame.focus();
+    }
+
+    function request(message) {
+        if (typeof window[REQUEST_BINDING] === 'function') window[REQUEST_BINDING](JSON.stringify(message));
+    }
+
+    function showConversation(conversation) {
+        window.focus();
+        setOpen(true);
+        if (conversation) request({conversation: conversation});
+    }
+
+    function notify(message) {
+        if (message.conversation && opened && document.hasFocus()) return;
+        var lines = message.title.split(LINE_BREAKS);
+        var options = {body: lines.slice(1).concat(message.body ? [message.body] : []).join('\n')};
+        if (message.icon) options.icon = message.icon;
+        if (message.tag) {
+            options.tag = NOTIFICATION_TAG_PREFIX + message.tag;
+            options.renotify = true;
+        }
+        var notification = new Notification(lines[0], options);
+        notifications[message.id] = notification;
+        notification.onclick = function() { showConversation(message.conversation); };
+        notification.onclose = function() {
+            if (notifications[message.id] === notification) delete notifications[message.id];
+        };
+    }
+
+    function closeNotification(id) {
+        var notification = notifications[id];
+        if (!notification) return;
+        delete notifications[id];
+        if (typeof notification.close === 'function') notification.close();
     }
 
     function changed(current, recorded) {
@@ -190,6 +229,7 @@
 
     function uninstall() {
         if (opened) setOpen(false);
+        Object.keys(notifications).forEach(closeNotification);
         titleObserver.disconnect();
         clearInterval(checkTimer);
         document.removeEventListener('click', closeForRailButton, true);
@@ -211,12 +251,15 @@
     titleObserver.observe(document.head || document.documentElement, {subtree: true, childList: true, characterData: true});
     var checkTimer = setInterval(check, CHECK_MS);
     place();
+    request({shown: false});
     window.__teamsNgChat = {
         open: function() { setOpen(true); },
         close: function() { setOpen(false); },
         isOpen: function() { return Boolean(opened); },
         ownsFrame: function(element) { return element === frame; },
         update: update,
+        notify: notify,
+        closeNotification: closeNotification,
         uninstall: uninstall,
     };
 })();

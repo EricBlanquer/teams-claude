@@ -5,6 +5,7 @@ import json
 import socket
 import threading
 import unittest
+from unittest import mock
 
 import websockets
 
@@ -13,6 +14,8 @@ import ng_chat
 
 DOCUMENT = b"<!doctype html><title>NG</title>"
 FRAMING_POLICY = "script-src 'self'; frame-ancestors 'self'; worker-src 'self' blob:"
+STARTUP = ("Page.enable", "Fetch.enable", "Runtime.addBinding", "Target.setAutoAttach", "Runtime.evaluate")
+ICON = "data:image/png;base64,iVBORw0KGgo="
 
 
 class ChatServer(http.server.ThreadingHTTPServer):
@@ -129,7 +132,7 @@ class NgChatTest(unittest.TestCase):
                 self.assertEqual(message["method"], method)
                 await websocket.send(json.dumps({"id": message["id"], **response}))
 
-            for expected in ("Page.enable", "Fetch.enable", "Target.setAutoAttach", "Runtime.evaluate"):
+            for expected in STARTUP:
                 await answer(expected)
             for event, expected in events:
                 await websocket.send(json.dumps(event))
@@ -142,7 +145,7 @@ class NgChatTest(unittest.TestCase):
                 await asyncio.wait_for(ng_chat.run(f"ws://127.0.0.1:{port}", app), 10)
 
         asyncio.run(scenario())
-        return received
+        return received[len(STARTUP):], received[:len(STARTUP)]
 
     def frame_check(self, shown):
         return [
@@ -165,20 +168,20 @@ class NgChatTest(unittest.TestCase):
             "request": {"url": self.origin + "/sso-gateway/google/login", "headers": {}},
         }}
         reload = {"method": "Page.loadEventFired", "params": {}}
-        received = self.serve_page(app, [
+        received, startup = self.serve_page(app, [
             (paused, self.frame_check(True) + ["Fetch.fulfillRequest"]),
             (other, ["Fetch.continueRequest"]),
             (reload, ["Runtime.evaluate"]),
         ])
-        enable = received[1]["params"]["patterns"]
+        enable = startup[1]["params"]["patterns"]
         self.assertEqual(enable, [{"urlPattern": self.origin + "/*", "resourceType": "Document", "requestStage": "Request"}])
-        self.assertIn(json.dumps(app), received[3]["params"]["expression"])
-        self.assertEqual(received[4]["params"], {"frameId": "chat-frame"})
-        self.assertEqual(received[5]["params"], {"backendNodeId": 7, "objectGroup": "teams-ng-chat-frame-owner-interception-1"})
-        self.assertEqual(received[6]["params"]["objectId"], "owner-1")
-        self.assertEqual(received[6]["params"]["functionDeclaration"], ng_chat.CHAT_FRAME_CHECK)
-        self.assertEqual(received[7]["params"], {"objectGroup": "teams-ng-chat-frame-owner-interception-1"})
-        fulfill = received[8]["params"]
+        self.assertIn(json.dumps(app), startup[4]["params"]["expression"])
+        self.assertEqual(received[0]["params"], {"frameId": "chat-frame"})
+        self.assertEqual(received[1]["params"], {"backendNodeId": 7, "objectGroup": "teams-ng-chat-frame-owner-interception-1"})
+        self.assertEqual(received[2]["params"]["objectId"], "owner-1")
+        self.assertEqual(received[2]["params"]["functionDeclaration"], ng_chat.CHAT_FRAME_CHECK)
+        self.assertEqual(received[3]["params"], {"objectGroup": "teams-ng-chat-frame-owner-interception-1"})
+        fulfill = received[4]["params"]
         self.assertEqual(fulfill["requestId"], "interception-1")
         self.assertEqual(fulfill["responseCode"], 200)
         self.assertEqual(base64.b64decode(fulfill["body"]), DOCUMENT)
@@ -187,8 +190,8 @@ class NgChatTest(unittest.TestCase):
         self.assertNotIn("content-length", names)
         self.assertIn({"name": "Content-Security-Policy", "value": "script-src 'self'; worker-src 'self' blob:"}, fulfill["responseHeaders"])
         self.assertIn({"name": "content-security-policy", "value": ng_chat.CHAT_FRAMING_POLICY}, fulfill["responseHeaders"])
-        self.assertEqual(received[9]["params"], {"requestId": "interception-2"})
-        self.assertEqual(received[10]["params"]["expression"], received[3]["params"]["expression"])
+        self.assertEqual(received[5]["params"], {"requestId": "interception-2"})
+        self.assertEqual(received[6]["params"]["expression"], startup[4]["params"]["expression"])
 
     def test_the_chat_page_keeps_its_framing_restrictions_in_any_other_frame(self):
         app = ng_chat.app_url(self.origin + "/")
@@ -201,62 +204,179 @@ class NgChatTest(unittest.TestCase):
             }}
 
         unowned = [("DOM.getFrameOwner", {"error": {"code": -32000, "message": "Frame with the given id does not belong to the target."}}), "Runtime.releaseObjectGroup"]
-        received = self.serve_page(app, [
+        received, _ = self.serve_page(app, [
             (paused("interception-1"), self.frame_check(False) + ["Fetch.continueRequest"]),
             (paused("interception-2"), unowned + ["Fetch.continueRequest"]),
         ])
-        self.assertEqual(received[8]["params"], {"requestId": "interception-1"})
-        self.assertEqual(received[9]["params"], {"frameId": "other-frame"})
-        self.assertEqual(received[10]["params"], {"objectGroup": "teams-ng-chat-frame-owner-interception-2"})
-        self.assertEqual(received[11]["params"], {"requestId": "interception-2"})
+        self.assertEqual(received[4]["params"], {"requestId": "interception-1"})
+        self.assertEqual(received[5]["params"], {"frameId": "other-frame"})
+        self.assertEqual(received[6]["params"], {"objectGroup": "teams-ng-chat-frame-owner-interception-2"})
+        self.assertEqual(received[7]["params"], {"requestId": "interception-2"})
         self.assertEqual(len(self.server.requests), 0)
 
     def test_a_chat_page_that_cannot_be_reached_fails_its_load_instead_of_staying_paused(self):
         origin = f"http://127.0.0.1:{unused_port()}"
         paused = {"method": "Fetch.requestPaused", "params": {"requestId": "interception-1", "frameId": "chat-frame", "request": {"url": origin + "/", "headers": {}}}}
-        received = self.serve_page(ng_chat.app_url(origin), [(paused, self.frame_check(True) + ["Fetch.failRequest"])])
-        self.assertEqual(received[8]["params"], {"requestId": "interception-1", "errorReason": "ConnectionFailed"})
+        received, _ = self.serve_page(ng_chat.app_url(origin), [(paused, self.frame_check(True) + ["Fetch.failRequest"])])
+        self.assertEqual(received[4]["params"], {"requestId": "interception-1", "errorReason": "ConnectionFailed"})
 
-    def test_the_chat_frame_reports_its_unread_count_and_title_to_teams(self):
+    def attach(self, session, target, url="", waiting=True):
+        return {"method": "Target.attachedToTarget", "params": {
+            "sessionId": session,
+            "targetInfo": {"targetId": target, "type": "iframe", "url": url},
+            "waitingForDebugger": waiting,
+        }}
+
+    def info(self, target, url):
+        return {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": target, "type": "iframe", "url": url}}}
+
+    def binding(self, name, payload, session=None):
+        event = {"method": "Runtime.bindingCalled", "params": {"name": name, "payload": json.dumps(payload)}}
+        if session:
+            event["sessionId"] = session
+        return event
+
+    def test_every_new_frame_gets_the_watcher_before_it_runs_and_only_the_chat_frame_reaches_teams(self):
         app = ng_chat.app_url(self.origin + "/")
-        chat = {"method": "Target.attachedToTarget", "params": {
-            "sessionId": "frame-session",
-            "targetInfo": {"type": "iframe", "url": self.origin + "/#/activity/lg/723"},
-        }}
-        calendar = {"method": "Target.attachedToTarget", "params": {
-            "sessionId": "calendar-session",
-            "targetInfo": {"type": "iframe", "url": "https://outlook.office.com/hosted/calendar/view/week"},
-        }}
-        state = {"method": "Runtime.bindingCalled", "sessionId": "frame-session", "params": {
-            "name": ng_chat.STATE_BINDING,
-            "payload": json.dumps({"unread": 2, "title": "ngIstra - Conversations"}),
-        }}
-        received = self.serve_page(app, [
-            (calendar, []),
-            (chat, ["Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]),
-            (state, ["Runtime.evaluate"]),
+        prepare = ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.runIfWaitingForDebugger"]
+        state = {"kind": "state", "unread": 2, "title": "ngIstra - Conversations"}
+        received, startup = self.serve_page(app, [
+            (self.attach("calendar-session", "calendar"), prepare),
+            (self.info("calendar", "https://outlook.office.com/hosted/calendar/view/week"), ["Runtime.removeBinding", "Runtime.disable", "Page.disable"]),
+            (self.info("calendar", "https://outlook.office.com/hosted/calendar/view/day"), []),
+            (self.attach("chat-session", "chat"), prepare),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session"), ["Runtime.evaluate"]),
+            (self.info("chat", self.origin + "/"), []),
+            (self.info("chat", self.origin + "/#/activity/lg"), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "calendar-session"), []),
+            ({"method": "Page.loadEventFired", "sessionId": "chat-session", "params": {}}, []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session"), ["Runtime.evaluate"]),
         ])
-        self.assertEqual(received[2]["params"]["filter"], [{"type": "iframe"}, {"exclude": True}])
-        watch = received[4:7]
-        self.assertEqual([message.get("sessionId") for message in watch], ["frame-session"] * 3)
-        self.assertEqual(watch[0]["params"], {"name": ng_chat.STATE_BINDING})
-        frame_script = ng_chat.FRAME_SCRIPT.read_text(encoding="utf-8")
-        self.assertEqual(watch[1]["params"], {"source": frame_script})
-        self.assertEqual(watch[2]["params"], {"expression": frame_script})
-        self.assertNotIn("sessionId", received[7])
-        self.assertEqual(received[7]["params"]["expression"],
+        self.assertEqual(startup[2]["params"], {"name": ng_chat.REQUEST_BINDING})
+        self.assertEqual(startup[3]["params"], {
+            "autoAttach": True,
+            "waitForDebuggerOnStart": True,
+            "flatten": True,
+            "filter": [{"type": "iframe"}, {"exclude": True}],
+        })
+        self.assertEqual([message["sessionId"] for message in received[:14]], ["calendar-session"] * 8 + ["chat-session"] * 6)
+        self.assertEqual(received[5]["params"], {"name": ng_chat.REPORT_BINDING})
+        self.assertEqual(received[10]["params"], {"name": ng_chat.REPORT_BINDING})
+        self.assertEqual(received[11]["params"], {"source": ng_chat.frame_script(app)})
+        self.assertEqual(received[13]["params"], {"expression": "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(false)"})
+        self.assertNotIn("sessionId", received[14])
+        self.assertEqual(received[14]["params"]["expression"],
                          'window.__teamsNgChat && window.__teamsNgChat.update({"unread": 2, "title": "ngIstra - Conversations"})')
 
-    def test_only_a_valid_unread_count_and_title_reach_teams(self):
-        self.assertEqual(ng_chat.chat_state('{"unread": 3, "title": "NG"}'), {"unread": 3, "title": "NG"})
-        self.assertEqual(ng_chat.chat_state('{"unread": null, "title": "' + "x" * 300 + '"}'), {"unread": None, "title": "x" * 200})
-        self.assertEqual(ng_chat.chat_state('{"unread": "3", "title": 4}'), {"unread": None, "title": None})
-        self.assertEqual(ng_chat.chat_state('{"unread": -1}'), {"unread": None, "title": None})
-        self.assertEqual(ng_chat.chat_state('{"unread": true}'), {"unread": None, "title": None})
-        for invalid in ("[1]", "not json"):
-            with self.assertRaises(ValueError):
-                ng_chat.chat_state(invalid)
+    def test_a_chat_frame_already_running_gets_the_watcher_at_once(self):
+        app = ng_chat.app_url(self.origin + "/")
+        received, _ = self.serve_page(app, [
+            (self.attach("calendar-session", "calendar", "https://outlook.office.com/hosted/calendar/view/week", False), []),
+            (self.attach("chat-session", "chat", self.origin + "/#/activity/lg/723", False), ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]),
+        ])
+        self.assertEqual(received[3]["params"], {"source": ng_chat.frame_script(app)})
+        self.assertEqual(received[4]["params"], {"expression": ng_chat.frame_script(app)})
+        self.assertEqual(received[4]["sessionId"], "chat-session")
 
+    def test_the_frame_script_only_watches_the_chat_origin(self):
+        script = ng_chat.frame_script(ng_chat.app_url("https://NG.example.test:8443/app/"))
+        self.assertIn('var CHAT_ORIGIN = "https://ng.example.test:8443";', script)
+        self.assertNotIn("__NG_CHAT_ORIGIN__", script)
+
+    def test_the_chat_notifications_reach_teams_and_a_clicked_one_shows_its_conversation_in_the_chat(self):
+        app = ng_chat.app_url(self.origin + "/")
+        notification = {"kind": "notify", "id": 3, "title": "Nicolas Coevoet", "body": "hello", "icon": ICON, "tag": "conversation-723", "conversation": "723"}
+        received, _ = self.serve_page(app, [
+            (self.attach("chat-session", "chat", self.origin + "/", False), ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]),
+            (self.binding(ng_chat.REPORT_BINDING, notification, "chat-session"), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "close", "id": 3}, "chat-session"), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REQUEST_BINDING, {"conversation": "723"}, "chat-session"), []),
+            (self.binding(ng_chat.REQUEST_BINDING, {"conversation": "723"}), ["Runtime.evaluate"]),
+            ({"method": "Target.detachedFromTarget", "params": {"sessionId": "chat-session"}}, []),
+            (self.binding(ng_chat.REQUEST_BINDING, {"conversation": "723"}), []),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "close", "id": 3}, "chat-session"), []),
+            ({"method": "Page.loadEventFired", "params": {}}, ["Runtime.evaluate"]),
+        ])
+        notify = received[5]["params"]["expression"]
+        prefix = "window.__teamsNgChat && window.__teamsNgChat.notify("
+        self.assertTrue(notify.startswith(prefix) and notify.endswith(")"), notify)
+        shown = json.loads(notify[len(prefix):-1])
+        self.assertEqual(shown, {key: value for key, value in notification.items() if key != "kind"})
+        self.assertEqual(received[6]["params"]["expression"], "window.__teamsNgChat && window.__teamsNgChat.closeNotification(3)")
+        self.assertEqual(received[7]["sessionId"], "chat-session")
+        self.assertEqual(received[7]["params"]["expression"],
+                         'window.__teamsNgChatShowConversation && window.__teamsNgChatShowConversation("723")')
+        self.assertIn("installNgChat", received[8]["params"]["expression"])
+
+    def test_a_frame_gone_during_a_call_is_not_reported_as_a_failure(self):
+        async def fail(error):
+            raise error
+
+        async def scenario():
+            for error in (ng_chat.CdpError("Session with given id not found.", -32001), ng_chat.CdpError("Not allowed", -32000), ValueError("Unknown chat report")):
+                task = ng_chat.keep_in_background(fail(error))
+                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.sleep(0)
+
+        with mock.patch.object(ng_chat, "log") as log:
+            asyncio.run(scenario())
+        self.assertEqual([call.args[0] for call in log.call_args_list], [
+            "Failed: CdpError('Not allowed (-32000)')",
+            "Failed: ValueError('Unknown chat report')",
+        ])
+
+    def test_only_valid_chat_reports_reach_teams(self):
+        report = ng_chat.chat_report
+        self.assertEqual(report('{"kind": "state", "unread": 3, "title": "NG"}'), ("update", {"unread": 3, "title": "NG"}))
+        self.assertEqual(report('{"kind": "state", "unread": null, "title": "' + "x" * 300 + '"}'), ("update", {"unread": None, "title": "x" * 200}))
+        for unread in ('"3"', "-1", "true", "100000"):
+            self.assertEqual(report('{"kind": "state", "unread": ' + unread + ', "title": 4}'), ("update", {"unread": None, "title": None}))
+        self.assertEqual(report('{"kind": "close", "id": 4}'), ("closeNotification", 4))
+        self.assertEqual(report('{"kind": "ready"}'), (None, None))
+        notification = {"kind": "notify", "id": 1, "title": "Incoming call\rAlice", "body": "b" * 1200, "icon": ICON, "tag": "t", "conversation": "723"}
+        self.assertEqual(report(json.dumps(notification)), ("notify", {
+            "id": 1, "title": "Incoming call\rAlice", "body": "b" * 1000, "icon": ICON, "tag": "t", "conversation": "723",
+        }))
+        for icon in ("https://ng.example.test/avatar.png", "data:image/svg+xml;base64,PHN2Zz4=", "data:image/png;base64," + "A" * ng_chat.MAX_ICON_LENGTH):
+            self.assertEqual(report(json.dumps(notification | {"icon": icon}))[1]["icon"], "")
+        for conversation in ("72 3", "x" * 65, 723, "<b>"):
+            self.assertIsNone(report(json.dumps(notification | {"conversation": conversation}))[1]["conversation"])
+        self.assertEqual(report(json.dumps({"kind": "notify", "id": 2, "title": "T"})), ("notify", {
+            "id": 2, "title": "T", "body": "", "icon": "", "tag": "", "conversation": None,
+        }))
+        for invalid in ("[1]", "not json", '{"kind": "other"}', '{"unread": 1}', '{"kind": "close"}', '{"kind": "close", "id": -1}',
+                        '{"kind": "notify", "id": 1}', '{"kind": "notify", "id": 1, "title": ""}', '{"kind": "notify", "title": "T"}'):
+            with self.assertRaises(ValueError, msg=invalid):
+                report(invalid)
+
+    def test_the_chat_knows_whether_teams_shows_it_even_when_it_loads_again(self):
+        app = ng_chat.app_url(self.origin + "/")
+        running = ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]
+        received, _ = self.serve_page(app, [
+            (self.binding(ng_chat.REQUEST_BINDING, {"shown": True}), []),
+            ({"method": "Page.loadEventFired", "params": {}}, ["Runtime.evaluate"]),
+            (self.attach("chat-session", "chat", self.origin + "/", False), running),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session"), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REQUEST_BINDING, {"shown": False}), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session"), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "unknown-session"), []),
+            (self.binding(ng_chat.REQUEST_BINDING, {"shown": "yes"}), []),
+            ({"method": "Page.loadEventFired", "params": {}}, ["Runtime.evaluate"]),
+        ])
+        shown = [message["params"]["expression"] for message in received[6:9]]
+        self.assertEqual(shown, [
+            "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(true)",
+            "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(false)",
+            "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(false)",
+        ])
+        self.assertEqual([message["sessionId"] for message in received[6:9]], ["chat-session"] * 3)
+
+    def test_only_a_valid_request_of_the_teams_page_reaches_the_chat(self):
+        self.assertEqual(ng_chat.page_request('{"conversation": "723"}'), (ng_chat.SHOW_CONVERSATION, "723"))
+        self.assertEqual(ng_chat.page_request('{"shown": true}'), (ng_chat.SET_SHOWN, True))
+        for invalid in ('{"conversation": "7 23"}', '{"conversation": 723}', '{"shown": 1}', "[]", "{}", "nope"):
+            with self.assertRaises(ValueError, msg=invalid):
+                ng_chat.page_request(invalid)
 
 if __name__ == "__main__":
     unittest.main()

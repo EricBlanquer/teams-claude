@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(`${__dirname}/ng_chat.js`, 'utf8').replace("'__NG_CHAT_URL__'", JSON.stringify('https://ng.example.test/'));
-const frameSource = fs.readFileSync(`${__dirname}/ng_chat_frame.js`, 'utf8');
+const CHAT_ORIGIN = 'https://ng.example.test';
+const frameSource = fs.readFileSync(`${__dirname}/ng_chat_frame.js`, 'utf8').replace("'__NG_CHAT_ORIGIN__'", JSON.stringify(CHAT_ORIGIN));
 const CONVERSATION = '19:alice@unq.gbl.spaces';
 const TEAMS_TITLE = '(2) Conversation | Alice | Microsoft Teams';
 
@@ -46,7 +47,12 @@ function environment({host = 'teams.cloud.microsoft'} = {}) {
     FakeMutationObserver.all = [];
     const intervals = [];
     const listeners = {document: {}, window: {}};
-    const page = {conversation: CONVERSATION};
+    const page = {conversation: CONVERSATION, focused: true, windowFocused: 0, requests: []};
+    class FakeNotification {
+        constructor(title, options) { this.title = title; this.options = options; this.closed = 0; FakeNotification.shown.push(this); }
+        close() { this.closed++; if (this.onclose) this.onclose(); }
+    }
+    FakeNotification.shown = [];
 
     function element(tag) {
         const node = {
@@ -92,6 +98,7 @@ function environment({host = 'teams.cloud.microsoft'} = {}) {
         querySelector: selector => all(document.documentElement).find(node => matches(node, selector)) || null,
         querySelectorAll: selector => all(document.documentElement).filter(node => matches(node, selector)),
         getElementById: id => all(document.documentElement).find(node => node.id === id) || null,
+        hasFocus: () => page.focused,
         addEventListener: (name, handler, capture) => { listeners.document[name] = {handler, capture}; },
         removeEventListener: (name, handler) => { if (listeners.document[name]?.handler === handler) delete listeners.document[name]; },
     };
@@ -132,7 +139,9 @@ function environment({host = 'teams.cloud.microsoft'} = {}) {
     document.body.append(rail);
 
     const context = {
-        document, console, location: {hostname: host}, MutationObserver: FakeMutationObserver,
+        document, console, location: {hostname: host}, MutationObserver: FakeMutationObserver, Notification: FakeNotification, JSON, Object,
+        focus: () => { page.windowFocused++; },
+        __teamsNgChatRequest: payload => page.requests.push(JSON.parse(payload)),
         addEventListener: (name, handler) => { listeners.window[name] = handler; },
         removeEventListener: (name, handler) => { if (listeners.window[name] === handler) delete listeners.window[name]; },
         setInterval: (handler, delay) => intervals.push({handler, delay, cleared: false}),
@@ -160,8 +169,22 @@ function environment({host = 'teams.cloud.microsoft'} = {}) {
     const badge = () => document.getElementById('teams-ng-chat-badge');
     const view = () => document.getElementById('teams-ng-chat-view');
     const isOpen = () => document.body.hasAttribute('data-teams-ng-chat-open');
-    return {context, document, page, rail, end, more, filler, chat, calendar, intervals, listeners, install, click, tick, ng, badge, view, isOpen};
+    page.conversations = () => page.requests.filter(request => 'conversation' in request);
+    return {context, document, page, rail, end, more, filler, chat, calendar, intervals, listeners, install, click, tick, ng, badge, view, isOpen, notifications: FakeNotification.shown};
 }
+
+test('the chat learns whether Teams shows it', () => {
+    const env = environment();
+    env.click(env.ng());
+    env.click(env.ng());
+    env.click(env.ng());
+    env.context.__teamsNgChat.open();
+    env.click(env.chat.button);
+    env.click(env.ng());
+    env.context.__teamsNgChat.uninstall();
+    const shown = env.page.requests.map(request => request.shown);
+    assert.deepEqual(shown, [false, true, false, true, false, true, false]);
+});
 
 test('the button follows the more apps button in the rail and the chat loads hidden next to the rail', () => {
     const env = environment();
@@ -303,16 +326,92 @@ test('the button shows the number of unread NG conversations', () => {
     assert.equal(env.ng().getAttribute('aria-label'), 'myIstra NG');
 });
 
-function frame({binding = true} = {}) {
+test('an NG notification shows in Teams and its click shows the chat with its conversation', () => {
+    const env = environment();
+    env.context.__teamsNgChat.notify({id: 1, title: 'Nicolas Coevoet', body: 'hello', icon: 'data:image/png;base64,AA==', tag: 'conversation-723', conversation: '723'});
+    const [shown] = env.notifications;
+    assert.equal(shown.title, 'Nicolas Coevoet');
+    assert.deepEqual({...shown.options}, {body: 'hello', icon: 'data:image/png;base64,AA==', tag: 'teams-ng-chat-conversation-723', renotify: true});
+    shown.onclick();
+    assert.equal(env.page.windowFocused, 1);
+    assert.equal(env.isOpen(), true);
+    assert.deepEqual(env.page.conversations(), [{conversation: '723'}]);
+});
+
+test('a call notification of NG keeps its lines and opens the chat without asking for a conversation', () => {
+    const env = environment();
+    env.click(env.ng());
+    env.context.__teamsNgChat.notify({id: 1, title: 'Incoming call\rAlice', body: '', icon: '', tag: '', conversation: null});
+    const [shown] = env.notifications;
+    assert.equal(shown.title, 'Incoming call');
+    assert.deepEqual({...shown.options}, {body: 'Alice'});
+    env.click(env.chat.button);
+    shown.onclick();
+    assert.equal(env.isOpen(), true);
+    assert.deepEqual(env.page.conversations(), []);
+});
+
+test('a message notification is left to the chat while the chat is shown in the focused window', () => {
+    const env = environment();
+    const message = {id: 1, title: 'Alice', body: 'hi', icon: '', tag: 'conversation-1', conversation: '1'};
+    env.click(env.ng());
+    env.context.__teamsNgChat.notify(message);
+    assert.equal(env.notifications.length, 0);
+    env.page.focused = false;
+    env.context.__teamsNgChat.notify(message);
+    env.page.focused = true;
+    env.click(env.ng());
+    env.context.__teamsNgChat.notify({...message, id: 2});
+    assert.equal(env.notifications.length, 2);
+});
+
+test('NG closes its notifications in Teams, and removing the chat closes the ones left', () => {
+    const env = environment();
+    const call = {title: 'Incoming call\rAlice', body: '', icon: '', tag: '', conversation: null};
+    env.context.__teamsNgChat.notify({...call, id: 1});
+    env.context.__teamsNgChat.notify({...call, id: 2});
+    env.context.__teamsNgChat.notify({...call, id: 3});
+    const [first, second, third] = env.notifications;
+    env.context.__teamsNgChat.closeNotification(1);
+    env.context.__teamsNgChat.closeNotification(1);
+    env.context.__teamsNgChat.closeNotification(9);
+    assert.equal(first.closed, 1);
+    second.close();
+    env.context.__teamsNgChat.closeNotification(2);
+    assert.equal(second.closed, 1, 'a notification closed in Teams is forgotten');
+    env.context.__teamsNgChat.uninstall();
+    assert.equal(third.closed, 1);
+});
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+function frame({binding = true, origin = CHAT_ORIGIN} = {}) {
     const reports = [];
-    const page = {filter: null, title: 'ngIstra - Eric - Conversations'};
-    const document = {
-        get title() { return page.title; },
+    const clock = {now: 0};
+    const icons = {};
+    const page = {filter: null, title: 'ngIstra - Eric - Conversations', items: [], events: [], visibility: 'visible'};
+    class FakeDocument {
+        get visibilityState() { return page.visibility; }
+        get hidden() { return page.visibility === 'hidden'; }
+    }
+    const document = Object.assign(new FakeDocument(), {
         querySelector: selector => selector === '[data-testid="conversation-list-filter-unread"]' ? page.filter : null,
+        querySelectorAll: selector => selector === '[data-testid="conversation-list-item"]' ? page.items : [],
+        dispatchEvent: event => page.events.push(event.type),
+    });
+    Object.defineProperty(document, 'title', {get: () => page.title});
+    class FakeFileReader {
+        readAsDataURL(blob) { this.result = `data:${blob.type};base64,${blob.data}`; Promise.resolve().then(() => this.onload()); }
+    }
+    const context = {
+        document, Document: FakeDocument, JSON, parseInt, Object, Array, String, Promise, EventTarget, Event, MutationObserver: FakeMutationObserver, FileReader: FakeFileReader,
+        location: {origin},
+        Date: {now: () => clock.now},
+        fetch: url => icons[url] ? Promise.resolve({ok: true, blob: () => Promise.resolve(icons[url])}) : Promise.reject(new TypeError('Failed to fetch')),
+        Notification: 'the denied one',
     };
-    const context = {document, JSON, parseInt, MutationObserver: FakeMutationObserver};
     context.window = context;
-    if (binding) context.__teamsNgChatState = payload => reports.push(JSON.parse(payload));
+    if (binding) context.__teamsNgChatReport = payload => reports.push(JSON.parse(payload));
     vm.createContext(context);
     const run = () => vm.runInContext(frameSource, context);
     run();
@@ -323,13 +422,23 @@ function frame({binding = true} = {}) {
             querySelector: selector => selector === '.mat-badge-content' ? badge : null,
         };
     }
-    return {page, reports, run, unreadFilter, changed: () => FakeMutationObserver.notify()};
+    function conversation(id, title, preview, unread, photo) {
+        const parts = {
+            '[data-testid="conversation-list-item-title"]': title === null ? null : {textContent: ` ${title} `},
+            '[data-testid="conversation-list-item-preview"]': {textContent: ` ${preview} `},
+            '[data-testid="conversation-list-item-badge"]': unread ? {textContent: String(unread)} : null,
+            img: photo ? {src: photo} : null,
+        };
+        return {clicks: 0, getAttribute: name => name === 'data-conversation-id' ? id : null, querySelector: selector => parts[selector] ?? null, click() { this.clicks++; }};
+    }
+    return {context, document, page, clock, icons, reports, run, unreadFilter, conversation, changed: () => FakeMutationObserver.notify()};
 }
 
 test('the chat frame reports the unread conversations of its Unread filter and its title, only when they change', () => {
     FakeMutationObserver.all = [];
     const chat = frame();
-    assert.deepEqual(chat.reports, [{unread: null, title: 'ngIstra - Eric - Conversations'}]);
+    const state = (unread, title) => ({kind: 'state', unread, title});
+    assert.deepEqual(chat.reports, [{kind: 'ready'}, state(null, 'ngIstra - Eric - Conversations')]);
     chat.page.filter = chat.unreadFilter(0);
     chat.changed();
     chat.changed();
@@ -337,19 +446,121 @@ test('the chat frame reports the unread conversations of its Unread filter and i
     chat.changed();
     chat.page.title = 'ngIstra - Eric - Tasks';
     chat.changed();
-    assert.deepEqual(chat.reports.slice(1), [
-        {unread: 0, title: 'ngIstra - Eric - Conversations'},
-        {unread: 3, title: 'ngIstra - Eric - Conversations'},
-        {unread: 3, title: 'ngIstra - Eric - Tasks'},
+    assert.deepEqual(chat.reports.slice(2), [
+        state(0, 'ngIstra - Eric - Conversations'),
+        state(3, 'ngIstra - Eric - Conversations'),
+        state(3, 'ngIstra - Eric - Tasks'),
     ]);
     chat.run();
     chat.changed();
-    assert.equal(chat.reports.length, 4, 'a second run of the script does not watch twice');
+    assert.equal(chat.reports.length, 5, 'a second run of the script does not watch twice');
 });
 
-test('the chat frame watches nothing without its binding', () => {
+test('the chat frame watches nothing without its binding, and another frame of Teams nothing at all', () => {
+    for (const options of [{binding: false}, {origin: 'https://outlook.office.com'}]) {
+        FakeMutationObserver.all = [];
+        const other = frame(options);
+        assert.equal(FakeMutationObserver.all.length, 0);
+        assert.deepEqual(other.reports, []);
+        assert.equal(other.context.Notification, 'the denied one');
+        assert.equal(other.context.__teamsNgChatShowConversation, undefined);
+        assert.equal(other.document.visibilityState, 'visible');
+    }
+});
+
+test('NG may notify through Teams: its notifications are reported with their icon and closed through Teams', async () => {
     FakeMutationObserver.all = [];
-    const chat = frame({binding: false});
-    assert.equal(FakeMutationObserver.all.length, 0);
-    assert.deepEqual(chat.reports, []);
+    const chat = frame();
+    const {Notification} = chat.context;
+    assert.equal(Notification.permission, 'granted');
+    const answers = [];
+    assert.equal(await Notification.requestPermission(answer => answers.push(answer)), 'granted');
+    assert.deepEqual(answers, ['granted']);
+    chat.icons['https://ng.example.test/alice.png'] = {type: 'image/png', size: 100, data: 'QUxJQ0U='};
+    const call = new Notification('Incoming call\rAlice', {icon: 'https://ng.example.test/alice.png', tag: '42', requireInteraction: true});
+    const closes = [];
+    call.addEventListener('close', () => closes.push('close'), {once: true});
+    await flush();
+    assert.deepEqual(chat.reports.slice(2), [{title: 'Incoming call\rAlice', body: '', tag: '42', kind: 'notify', id: 1, icon: 'data:image/png;base64,QUxJQ0U='}]);
+    call.close();
+    assert.deepEqual(chat.reports.at(-1), {kind: 'close', id: 1});
+    assert.deepEqual(closes, ['close']);
+    const early = new Notification('Voicemail\rBob', {icon: 'https://ng.example.test/alice.png'});
+    early.close();
+    await flush();
+    assert.deepEqual(chat.reports.slice(4), [{kind: 'close', id: 2}], 'a notification closed before its icon was read is never shown');
+});
+
+test('only a small picture fetched by the chat becomes a notification icon', async () => {
+    FakeMutationObserver.all = [];
+    const chat = frame();
+    chat.icons['https://ng.example.test/vector.svg'] = {type: 'image/svg+xml', size: 100, data: 'PHN2Zz4='};
+    chat.icons['https://ng.example.test/huge.png'] = {type: 'image/png', size: 300 * 1024, data: 'AA=='};
+    for (const icon of ['https://ng.example.test/vector.svg', 'https://ng.example.test/huge.png', 'https://ng.example.test/missing.png', undefined]) {
+        new chat.context.Notification('Call', {icon});
+    }
+    await flush();
+    assert.deepEqual(chat.reports.slice(2).map(report => report.icon), ['', '', '', '']);
+});
+
+test('a new message in a conversation is reported once the conversation list has settled', async () => {
+    FakeMutationObserver.all = [];
+    const chat = frame();
+    chat.icons['https://ng.example.test/nicolas.png'] = {type: 'image/jpeg', size: 10, data: 'TklDTw=='};
+    const list = unread => [
+        chat.conversation('726', 'Éric Blanquer', 'Hello', unread[726]),
+        chat.conversation('723', 'Nicolas Coevoet', 'hello you', unread[723], 'https://ng.example.test/nicolas.png'),
+    ];
+    const notified = () => chat.reports.filter(report => report.kind === 'notify');
+    chat.page.items = list({726: 1, 723: 0});
+    chat.changed();
+    chat.clock.now = 1000;
+    chat.page.items = list({726: 2, 723: 0});
+    chat.changed();
+    await flush();
+    assert.deepEqual(notified(), [], 'the unread conversations found while the list loads are not new');
+    chat.clock.now = 6000;
+    chat.page.items = list({726: 2, 723: 1});
+    chat.changed();
+    chat.changed();
+    await flush();
+    assert.deepEqual(notified(), [{title: 'Nicolas Coevoet', body: 'hello you', tag: 'conversation-723', conversation: '723', kind: 'notify', id: 1, icon: 'data:image/jpeg;base64,TklDTw=='}]);
+    chat.page.items = [];
+    chat.changed();
+    chat.page.items = list({726: 2, 723: 1});
+    chat.changed();
+    chat.page.items = list({726: 2, 723: 0});
+    chat.changed();
+    chat.page.items = [...list({726: 3, 723: 1}), chat.conversation('730', 'All', 'news', 1), chat.conversation('731', null, 'untitled', 1)];
+    chat.changed();
+    await flush();
+    const later = notified().slice(1).map(report => [report.id, report.conversation, report.title]).sort((first, second) => first[0] - second[0]);
+    assert.deepEqual(later, [[2, '726', 'Éric Blanquer'], [3, '723', 'Nicolas Coevoet'], [4, '730', 'All']]);
+});
+
+test('Teams can show a conversation of the chat list', () => {
+    FakeMutationObserver.all = [];
+    const chat = frame();
+    chat.page.items = [chat.conversation('726', 'Éric', '', 0), chat.conversation('723', 'Nicolas', '', 0)];
+    chat.context.__teamsNgChatShowConversation('723');
+    chat.context.__teamsNgChatShowConversation('999');
+    assert.deepEqual(chat.page.items.map(item => item.clicks), [0, 1]);
+});
+
+test('the chat sees itself hidden while Teams does not show it, so it marks nothing as read', () => {
+    FakeMutationObserver.all = [];
+    const chat = frame();
+    assert.deepEqual(chat.page.events, ['visibilitychange'], 'a chat already running learns at once that it is hidden');
+    assert.equal(chat.document.visibilityState, 'hidden');
+    assert.equal(chat.document.hidden, true);
+    chat.context.__teamsNgChatSetShown(true);
+    assert.equal(chat.document.visibilityState, 'visible');
+    assert.equal(chat.document.hidden, false);
+    chat.page.visibility = 'hidden';
+    assert.equal(chat.document.visibilityState, 'hidden', 'a minimized window still hides the shown chat');
+    chat.page.visibility = 'visible';
+    chat.context.__teamsNgChatSetShown(true);
+    chat.context.__teamsNgChatSetShown(false);
+    assert.equal(chat.document.visibilityState, 'hidden');
+    assert.deepEqual(chat.page.events, ['visibilitychange', 'visibilitychange', 'visibilitychange']);
 });
