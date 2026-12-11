@@ -154,7 +154,11 @@ def conversation_id(value):
 
 
 def chat_state(report):
-    return {"unread": bounded_number(report.get("unread"), MAX_UNREAD), "title": bounded_text(report.get("title"), MAX_TITLE_LENGTH)}
+    return {
+        "unread": bounded_number(report.get("unread"), MAX_UNREAD),
+        "uncounted": report.get("uncounted") is True,
+        "title": bounded_text(report.get("title"), MAX_TITLE_LENGTH),
+    }
 
 
 def chat_notification(report):

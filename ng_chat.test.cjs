@@ -309,7 +309,7 @@ test('removing the chat while it is shown gives Teams its title back', () => {
     assert.equal(env.document.title, 'Calendrier | Microsoft Teams');
 });
 
-test('the button shows the number of unread NG conversations', () => {
+test('the button shows the number of unread NG messages, or a dot while it cannot be counted', () => {
     const env = environment();
     assert.equal(env.badge().hasAttribute('hidden'), true);
     env.context.__teamsNgChat.update({unread: 2, title: 'ngIstra'});
@@ -321,9 +321,18 @@ test('the button shows the number of unread NG conversations', () => {
     assert.equal(env.badge().textContent, '99+');
     env.context.__teamsNgChat.update({unread: null, title: 'ngIstra'});
     assert.equal(env.badge().textContent, '99+', 'an unknown count keeps the last one');
+    env.context.__teamsNgChat.update({unread: null, uncounted: true, title: 'ngIstra'});
+    assert.equal(env.badge().hasAttribute('hidden'), false);
+    assert.equal(env.badge().hasAttribute('data-uncounted'), true);
+    assert.equal(env.badge().textContent, '');
+    assert.equal(env.ng().getAttribute('aria-label'), 'myIstra NG (unread messages)');
+    env.context.__teamsNgChat.update({unread: 3, uncounted: false, title: 'ngIstra'});
+    assert.equal(env.badge().hasAttribute('data-uncounted'), false);
+    assert.equal(env.badge().textContent, '3');
     env.context.__teamsNgChat.update({unread: 0, title: 'ngIstra'});
     assert.equal(env.badge().hasAttribute('hidden'), true);
     assert.equal(env.ng().getAttribute('aria-label'), 'myIstra NG');
+    assert.ok(env.document.getElementById('teams-ng-chat-style').textContent.includes('#teams-ng-chat-badge[data-uncounted]{'));
 });
 
 test('an NG notification shows in Teams without sound and its click shows the chat with its conversation', () => {
@@ -384,12 +393,13 @@ test('NG closes its notifications in Teams, and removing the chat closes the one
 });
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const settle = () => new Promise(resolve => setTimeout(resolve, 1)).then(flush);
 
 function frame({binding = true, origin = CHAT_ORIGIN} = {}) {
     const reports = [];
     const clock = {now: 0};
     const icons = {};
-    const page = {filter: null, title: 'ngIstra - Eric - Conversations', items: [], events: [], visibility: 'visible'};
+    const page = {filter: null, title: 'ngIstra - Eric - Conversations', items: [], events: [], visibility: 'visible', descriptions: {}, described: 0};
     class FakeDocument {
         get visibilityState() { return page.visibility; }
         get hidden() { return page.visibility === 'hidden'; }
@@ -398,6 +408,7 @@ function frame({binding = true, origin = CHAT_ORIGIN} = {}) {
         querySelector: selector => selector === '[data-testid="conversation-list-filter-unread"]' ? page.filter : null,
         querySelectorAll: selector => selector === '[data-testid="conversation-list-item"]' ? page.items : [],
         dispatchEvent: event => page.events.push(event.type),
+        getElementById: id => id in page.descriptions ? {textContent: page.descriptions[id]} : null,
     });
     Object.defineProperty(document, 'title', {get: () => page.title});
     class FakeFileReader {
@@ -407,6 +418,7 @@ function frame({binding = true, origin = CHAT_ORIGIN} = {}) {
         document, Document: FakeDocument, JSON, parseInt, Object, Array, String, Promise, EventTarget, Event, MutationObserver: FakeMutationObserver, FileReader: FakeFileReader,
         location: {origin},
         Date: {now: () => clock.now},
+        isNaN, setTimeout,
         fetch: url => icons[url] ? Promise.resolve({ok: true, blob: () => Promise.resolve(icons[url])}) : Promise.reject(new TypeError('Failed to fetch')),
         Notification: 'the denied one',
     };
@@ -422,38 +434,59 @@ function frame({binding = true, origin = CHAT_ORIGIN} = {}) {
             querySelector: selector => selector === '.mat-badge-content' ? badge : null,
         };
     }
-    function conversation(id, title, preview, unread, photo) {
+    function conversation(id, title, tooltip, unread, photo) {
         const parts = {
             '[data-testid="conversation-list-item-title"]': title === null ? null : {textContent: ` ${title} `},
-            '[data-testid="conversation-list-item-preview"]': {textContent: ` ${preview} `},
-            '[data-testid="conversation-list-item-badge"]': unread ? {textContent: String(unread)} : null,
+            '[data-testid="conversation-list-item-preview"]': {textContent: ' typing… '},
+            '[data-testid="conversation-list-item-badge"]': unread ? {textContent: ` ${unread} `} : null,
             img: photo ? {src: photo} : null,
         };
-        return {clicks: 0, getAttribute: name => name === 'data-conversation-id' ? id : null, querySelector: selector => parts[selector] ?? null, click() { this.clicks++; }};
+        const attributes = {'data-conversation-id': id};
+        if (tooltip !== null) {
+            page.described += 1;
+            page.descriptions[`cdk-describedby-message-${page.described}`] = tooltip;
+            attributes['aria-describedby'] = `cdk-describedby-message-other cdk-describedby-message-${page.described}`;
+        }
+        return {clicks: 0, getAttribute: name => attributes[name] ?? null, querySelector: selector => parts[selector] ?? null, click() { this.clicks++; }};
     }
     return {context, document, page, clock, icons, reports, run, unreadFilter, conversation, changed: () => FakeMutationObserver.notify()};
 }
 
-test('the chat frame reports the unread conversations of its Unread filter and its title, only when they change', () => {
+test('the chat frame reports its unread messages and its title, only when they change', () => {
     FakeMutationObserver.all = [];
     const chat = frame();
-    const state = (unread, title) => ({kind: 'state', unread, title});
+    const state = (unread, title, uncounted = false) => ({kind: 'state', unread, uncounted, title});
+    const conversations = counts => counts.map((count, index) => chat.conversation(String(index), 'C' + index, null, count));
     assert.deepEqual(chat.reports, [{kind: 'ready'}, state(null, 'ngIstra - Eric - Conversations')]);
     chat.page.filter = chat.unreadFilter(0);
+    chat.page.items = conversations([0, 0]);
     chat.changed();
     chat.changed();
-    chat.page.filter = chat.unreadFilter(3);
+    chat.page.filter = chat.unreadFilter(2);
+    chat.page.items = conversations([1, 0, 4]);
     chat.changed();
     chat.page.title = 'ngIstra - Eric - Tasks';
     chat.changed();
+    chat.page.items = conversations([1, '9+']);
+    chat.changed();
+    chat.page.items = conversations([1, 2]);
+    chat.changed();
+    chat.page.items = conversations([1, 0]);
+    chat.changed();
+    chat.page.filter = null;
+    chat.changed();
     assert.deepEqual(chat.reports.slice(2), [
         state(0, 'ngIstra - Eric - Conversations'),
-        state(3, 'ngIstra - Eric - Conversations'),
+        state(5, 'ngIstra - Eric - Conversations'),
+        state(5, 'ngIstra - Eric - Tasks'),
+        state(null, 'ngIstra - Eric - Tasks', true),
         state(3, 'ngIstra - Eric - Tasks'),
-    ]);
+        state(null, 'ngIstra - Eric - Tasks', true),
+        state(null, 'ngIstra - Eric - Tasks'),
+    ], 'a count that is not a number, or an unread conversation missing from the list, leaves the count unknown');
     chat.run();
     chat.changed();
-    assert.equal(chat.reports.length, 5, 'a second run of the script does not watch twice');
+    assert.equal(chat.reports.length, 9, 'a second run of the script does not watch twice');
 });
 
 test('the chat frame watches nothing without its binding, and another frame of Teams nothing at all', () => {
@@ -503,13 +536,13 @@ test('only a small picture fetched by the chat becomes a notification icon', asy
     assert.deepEqual(chat.reports.slice(2).map(report => report.icon), ['', '', '', '']);
 });
 
-test('a new message in a conversation is reported once the conversation list has settled', async () => {
+test('a new message in a conversation is reported with its sender once the conversation list has settled', async () => {
     FakeMutationObserver.all = [];
     const chat = frame();
     chat.icons['https://ng.example.test/nicolas.png'] = {type: 'image/jpeg', size: 10, data: 'TklDTw=='};
-    const list = unread => [
-        chat.conversation('726', 'Éric Blanquer', 'Hello', unread[726]),
-        chat.conversation('723', 'Nicolas Coevoet', 'hello you', unread[723], 'https://ng.example.test/nicolas.png'),
+    const list = (unread, last = 'hello you') => [
+        chat.conversation('726', 'Éric Blanquer', 'Éric Blanquer \u2013 11/12/2026 12:13\nHello', unread[726]),
+        chat.conversation('723', 'Nicolas Coevoet', `Nicolas Coevoet \u2013 11/12/2026 12:32\n${last}\nsecond line`, unread[723], 'https://ng.example.test/nicolas.png'),
     ];
     const notified = () => chat.reports.filter(report => report.kind === 'notify');
     chat.page.items = list({726: 1, 723: 0});
@@ -517,31 +550,53 @@ test('a new message in a conversation is reported once the conversation list has
     chat.clock.now = 1000;
     chat.page.items = list({726: 2, 723: 0});
     chat.changed();
-    await flush();
+    await settle();
     assert.deepEqual(notified(), [], 'the unread conversations found while the list loads are not new');
     chat.clock.now = 6000;
+    chat.page.items = list({726: 2, 723: 1}, 'an older message');
+    chat.changed();
     chat.page.items = list({726: 2, 723: 1});
     chat.changed();
-    chat.changed();
-    await flush();
-    assert.deepEqual(notified(), [{title: 'Nicolas Coevoet', body: 'hello you', tag: 'conversation-723', conversation: '723', kind: 'notify', id: 1, icon: 'data:image/jpeg;base64,TklDTw=='}]);
+    await settle();
+    assert.deepEqual(notified(), [{
+        title: 'Nicolas Coevoet', body: 'hello you\nsecond line', tag: 'conversation-723', conversation: '723', kind: 'notify', id: 1, icon: 'data:image/jpeg;base64,TklDTw==',
+    }], 'the message is read once the list has shown it, not from the typing preview');
     chat.page.items = [];
     chat.changed();
     chat.page.items = list({726: 2, 723: 1});
     chat.changed();
     chat.page.items = list({726: 2, 723: 0});
     chat.changed();
-    chat.page.items = [...list({726: 3, 723: 1}), chat.conversation('730', 'All', 'news', 1), chat.conversation('731', null, 'untitled', 1)];
+    chat.page.items = list({726: 2, 723: 1});
     chat.changed();
-    await flush();
-    const later = notified().slice(1).map(report => [report.id, report.conversation, report.title]).sort((first, second) => first[0] - second[0]);
-    assert.deepEqual(later, [[2, '726', 'Éric Blanquer'], [3, '723', 'Nicolas Coevoet'], [4, '730', 'All']]);
+    chat.page.items = [];
+    await settle();
+    assert.equal(notified().length, 1, 'a conversation gone from the list before its message is read is not notified');
+    chat.page.items = list({726: 2, 723: 0});
+    chat.changed();
+    chat.page.items = [
+        ...list({726: 3, 723: 1}),
+        chat.conversation('730', 'All', 'Nicolas Coevoet \u2013 11/12/2026 12:41\nnews', 1),
+        chat.conversation('731', null, 'untitled', 1),
+        chat.conversation('732', 'Team', 'Team\nGroup chat \u00b7 3 members', 1),
+        chat.conversation('733', 'Bob', null, 1),
+    ];
+    chat.changed();
+    await settle();
+    const later = notified().slice(1).map(report => [report.id, report.conversation, report.title, report.body]).sort((first, second) => first[0] - second[0]);
+    assert.deepEqual(later, [
+        [2, '726', 'Éric Blanquer', 'Hello'],
+        [3, '723', 'Nicolas Coevoet', 'hello you\nsecond line'],
+        [4, '730', 'All', 'Nicolas Coevoet: news'],
+        [5, '732', 'Team', ''],
+        [6, '733', 'Bob', ''],
+    ]);
 });
 
 test('Teams can show a conversation of the chat list', () => {
     FakeMutationObserver.all = [];
     const chat = frame();
-    chat.page.items = [chat.conversation('726', 'Éric', '', 0), chat.conversation('723', 'Nicolas', '', 0)];
+    chat.page.items = [chat.conversation('726', 'Éric', null, 0), chat.conversation('723', 'Nicolas', null, 0)];
     chat.context.__teamsNgChatShowConversation('723');
     chat.context.__teamsNgChatShowConversation('999');
     assert.deepEqual(chat.page.items.map(item => item.clicks), [0, 1]);

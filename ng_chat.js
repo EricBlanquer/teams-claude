@@ -20,6 +20,8 @@
     var TERMINAL_TOGGLES = ['#codex-terminal-toggle', '#claude-terminal-toggle'];
     var CHECK_MS = 1000;
     var MAX_BADGE_COUNT = 99;
+    var UNCOUNTED_ATTRIBUTE = 'data-uncounted';
+    var UNCOUNTED_LABEL = LABEL + ' (unread messages)';
     var TEAMS_TITLE_SUFFIX = ' | Microsoft Teams';
     var TEAMS_UNREAD_PREFIX = /^\(\d+\)\s*/;
     var REQUEST_BINDING = '__teamsNgChatRequest';
@@ -40,6 +42,7 @@
         '#' + BADGE_ID + '{position:absolute;top:5px;left:38px;box-sizing:border-box;min-width:16px;height:16px;padding:0 4px;border-radius:8px;' +
             'background:var(--colorPaletteRedBackground3,#c4314b);color:#fff;font:600 10px/16px "Segoe UI",sans-serif;text-align:center;pointer-events:none;}',
         '#' + BADGE_ID + '[hidden]{display:none;}',
+        '#' + BADGE_ID + '[' + UNCOUNTED_ATTRIBUTE + ']{top:8px;left:40px;min-width:10px;width:10px;height:10px;padding:0;}',
         '#' + BUTTON_ID + '[aria-pressed="true"]::before{content:"";position:absolute;left:2px;top:4px;bottom:4px;width:2px;border-radius:2px;background:currentColor;}',
         OPEN_SELECTOR + ' ' + PRESSED_RAIL_BUTTON_SELECTOR + ':not(#' + BUTTON_ID + '){' +
             '--colorNeutralForeground3BrandSelected:var(--colorNeutralForeground3);}',
@@ -148,17 +151,24 @@
         showTitle();
     }
 
-    function showUnread(count) {
-        var label = count > 0 ? LABEL + ' (' + count + ' unread)' : LABEL;
+    function showBadge(label, content, uncounted) {
         button.title = label;
         button.setAttribute('aria-label', label);
-        badge.textContent = count > MAX_BADGE_COUNT ? MAX_BADGE_COUNT + '+' : String(count);
-        if (count > 0) badge.removeAttribute('hidden');
+        badge.textContent = content;
+        if (uncounted) badge.setAttribute(UNCOUNTED_ATTRIBUTE, '');
+        else badge.removeAttribute(UNCOUNTED_ATTRIBUTE);
+        if (content || uncounted) badge.removeAttribute('hidden');
         else badge.setAttribute('hidden', '');
     }
 
+    function showUnread(count) {
+        if (count > 0) showBadge(LABEL + ' (' + count + ' unread)', count > MAX_BADGE_COUNT ? MAX_BADGE_COUNT + '+' : String(count), false);
+        else showBadge(LABEL, '', false);
+    }
+
     function update(state) {
-        if (typeof state.unread === 'number') showUnread(state.unread);
+        if (state.uncounted === true) showBadge(UNCOUNTED_LABEL, '', true);
+        else if (typeof state.unread === 'number') showUnread(state.unread);
         if (typeof state.title === 'string' && state.title) chatTitle = state.title;
         if (opened) showTitle();
     }

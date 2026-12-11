@@ -10,9 +10,13 @@
     var CONVERSATION_SELECTOR = '[data-testid="conversation-list-item"]';
     var CONVERSATION_ID_ATTRIBUTE = 'data-conversation-id';
     var CONVERSATION_TITLE_SELECTOR = '[data-testid="conversation-list-item-title"]';
-    var CONVERSATION_PREVIEW_SELECTOR = '[data-testid="conversation-list-item-preview"]';
     var CONVERSATION_BADGE_SELECTOR = '[data-testid="conversation-list-item-badge"]';
     var CONVERSATION_PHOTO_SELECTOR = 'img';
+    var DESCRIBED_BY_ATTRIBUTE = 'aria-describedby';
+    var MESSAGE_HEADER_SEPARATOR = ' \u2013 ';
+    var SENDER_SEPARATOR = ': ';
+    var LINE_BREAK = '\n';
+    var COUNT = /^\d+$/;
     var CONVERSATION_TAG_PREFIX = 'conversation-';
     var GRANTED = 'granted';
     var CLOSE_EVENT = 'close';
@@ -40,7 +44,12 @@
         return element ? element.textContent.trim() : '';
     }
 
-    function unread() {
+    function badgeCount(element) {
+        var value = text(element);
+        return COUNT.test(value) ? parseInt(value, 10) : NaN;
+    }
+
+    function unreadConversations() {
         var filter = document.querySelector(UNREAD_FILTER_SELECTOR);
         if (!filter) return null;
         var badge = filter.querySelector(BADGE_SELECTOR);
@@ -48,8 +57,23 @@
         return parseInt(badge.textContent, 10) || 0;
     }
 
+    function unread() {
+        var conversations = unreadConversations();
+        if (!conversations) return {unread: conversations, uncounted: false};
+        var counted = 0;
+        var messages = 0;
+        Array.prototype.forEach.call(document.querySelectorAll(CONVERSATION_SELECTOR), function(item) {
+            var badge = item.querySelector(CONVERSATION_BADGE_SELECTOR);
+            if (!badge) return;
+            counted += 1;
+            messages += badgeCount(badge);
+        });
+        return counted === conversations && !isNaN(messages) ? {unread: messages, uncounted: false} : {unread: null, uncounted: true};
+    }
+
     function reportState() {
-        var state = JSON.stringify({kind: 'state', unread: unread(), title: document.title});
+        var count = unread();
+        var state = JSON.stringify({kind: 'state', unread: count.unread, uncounted: count.uncounted, title: document.title});
         if (state === reportedState) return;
         reportedState = state;
         reportBinding(state);
@@ -118,13 +142,33 @@
     };
     window.Notification = TeamsNotification;
 
-    function notifyMessage(item, id) {
-        var title = text(item.querySelector(CONVERSATION_TITLE_SELECTOR));
+    function findConversation(id) {
+        var items = document.querySelectorAll(CONVERSATION_SELECTOR);
+        for (var index = 0; index < items.length; index++) {
+            if (items[index].getAttribute(CONVERSATION_ID_ATTRIBUTE) === String(id)) return items[index];
+        }
+        return null;
+    }
+
+    function lastMessage(item) {
+        var descriptions = (item.getAttribute(DESCRIBED_BY_ATTRIBUTE) || '').split(' ');
+        for (var index = 0; index < descriptions.length; index++) {
+            var lines = text(descriptions[index] && document.getElementById(descriptions[index])).split(LINE_BREAK);
+            var separator = lines[0].lastIndexOf(MESSAGE_HEADER_SEPARATOR);
+            if (separator > 0 && lines.length > 1) return {sender: lines[0].slice(0, separator), text: lines.slice(1).join(LINE_BREAK).trim()};
+        }
+        return null;
+    }
+
+    function notifyMessage(id) {
+        var item = findConversation(id);
+        var title = item && text(item.querySelector(CONVERSATION_TITLE_SELECTOR));
         if (!title) return;
         var photo = item.querySelector(CONVERSATION_PHOTO_SELECTOR);
+        var message = lastMessage(item);
         show({
             title: title,
-            body: text(item.querySelector(CONVERSATION_PREVIEW_SELECTOR)),
+            body: !message ? '' : message.sender === title ? message.text : message.sender + SENDER_SEPARATOR + message.text,
             tag: CONVERSATION_TAG_PREFIX + id,
             conversation: id,
         }, photo ? photo.src : '');
@@ -138,21 +182,16 @@
         Array.prototype.forEach.call(items, function(item) {
             var id = item.getAttribute(CONVERSATION_ID_ATTRIBUTE);
             if (!id) return;
-            var count = parseInt(text(item.querySelector(CONVERSATION_BADGE_SELECTOR)), 10) || 0;
+            var count = badgeCount(item.querySelector(CONVERSATION_BADGE_SELECTOR)) || 0;
             var previous = unreadByConversation[id] || 0;
             unreadByConversation[id] = count;
-            if (settled && count > previous) notifyMessage(item, id);
+            if (settled && count > previous) setTimeout(function() { notifyMessage(id); }, 0);
         });
     }
 
     window[SHOW_CONVERSATION] = function(id) {
-        var items = document.querySelectorAll(CONVERSATION_SELECTOR);
-        for (var index = 0; index < items.length; index++) {
-            if (items[index].getAttribute(CONVERSATION_ID_ATTRIBUTE) === String(id)) {
-                items[index].click();
-                return;
-            }
-        }
+        var item = findConversation(id);
+        if (item) item.click();
     };
 
     Object.defineProperty(Document.prototype, 'visibilityState', {

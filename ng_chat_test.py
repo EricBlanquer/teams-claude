@@ -249,7 +249,7 @@ class NgChatTest(unittest.TestCase):
     def test_every_new_frame_gets_the_watcher_before_it_runs_and_only_the_chat_frame_reaches_teams(self):
         app = ng_chat.app_url(self.origin + "/")
         prepare = ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.runIfWaitingForDebugger"]
-        state = {"kind": "state", "unread": 2, "title": "ngIstra - Conversations"}
+        state = {"kind": "state", "unread": 2, "uncounted": False, "title": "ngIstra - Conversations"}
         received, startup = self.serve_page(app, [
             (self.attach("calendar-session", "calendar"), prepare),
             (self.context("calendar-session", "calendar", 5, "https://outlook.office.com"), []),
@@ -279,7 +279,7 @@ class NgChatTest(unittest.TestCase):
         self.assertEqual(received[13]["params"], {"expression": self.shown(False), "contextId": 12})
         self.assertNotIn("sessionId", received[14])
         self.assertEqual(received[14]["params"]["expression"],
-                         'window.__teamsNgChat && window.__teamsNgChat.update({"unread": 2, "title": "ngIstra - Conversations"})')
+                         'window.__teamsNgChat && window.__teamsNgChat.update({"unread": 2, "uncounted": false, "title": "ngIstra - Conversations"})')
 
     def test_only_the_main_chat_context_of_the_chat_frame_reaches_teams(self):
         app = ng_chat.app_url(self.origin + "/")
@@ -379,10 +379,11 @@ class NgChatTest(unittest.TestCase):
 
     def test_only_valid_chat_reports_reach_teams(self):
         report = ng_chat.chat_report
-        self.assertEqual(report('{"kind": "state", "unread": 3, "title": "NG"}'), ("update", {"unread": 3, "title": "NG"}))
-        self.assertEqual(report('{"kind": "state", "unread": null, "title": "' + "x" * 300 + '"}'), ("update", {"unread": None, "title": "x" * 200}))
+        self.assertEqual(report('{"kind": "state", "unread": 3, "uncounted": false, "title": "NG"}'), ("update", {"unread": 3, "uncounted": False, "title": "NG"}))
+        self.assertEqual(report('{"kind": "state", "unread": null, "uncounted": true, "title": "' + "x" * 300 + '"}'),
+                         ("update", {"unread": None, "uncounted": True, "title": "x" * 200}))
         for unread in ('"3"', "-1", "true", "100000"):
-            self.assertEqual(report('{"kind": "state", "unread": ' + unread + ', "title": 4}'), ("update", {"unread": None, "title": None}))
+            self.assertEqual(report('{"kind": "state", "unread": ' + unread + ', "uncounted": 1, "title": 4}'), ("update", {"unread": None, "uncounted": False, "title": None}))
         self.assertEqual(report('{"kind": "close", "id": 4}'), ("closeNotification", 4))
         self.assertEqual(report('{"kind": "ready"}'), (None, None))
         notification = {"kind": "notify", "id": 1, "title": "Incoming call\rAlice", "body": "b" * 1200, "icon": ICON, "tag": "t", "conversation": "723"}
