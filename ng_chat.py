@@ -326,7 +326,11 @@ class ChatFrames:
         self.sessions = {}
         self.prepared = set()
         self.watched = set()
+        self.contexts = {}
         self.shown = False
+
+    def target_of(self, session_id):
+        return next((target_id for target_id, attached in self.sessions.items() if attached == session_id), None)
 
     def attached(self, params):
         target = params["targetInfo"]
@@ -340,39 +344,61 @@ class ChatFrames:
     def changed(self, target):
         session_id = self.sessions.get(target["targetId"])
         url = target.get("url", "")
-        if session_id is None or session_id in self.watched or not url:
+        if session_id is None or not url:
             return
-        if origin(url) != self.origin:
-            if session_id in self.prepared:
-                self.prepared.discard(session_id)
-                keep_in_background(release_frame(self.page, session_id))
-            return
-        self.watched.add(session_id)
-        if session_id not in self.prepared:
-            keep_in_background(watch_running_chat(self.page, session_id, self.script))
-        log("Watching the myIstra NG chat frame")
+        if origin(url) == self.origin:
+            if session_id not in self.watched:
+                self.watched.add(session_id)
+                if session_id not in self.prepared:
+                    keep_in_background(watch_running_chat(self.page, session_id, self.script))
+                log("Watching the myIstra NG chat frame")
+        elif session_id in self.watched or session_id in self.prepared:
+            self.forget(session_id)
+            keep_in_background(release_frame(self.page, session_id))
+
+    def forget(self, session_id):
+        self.watched.discard(session_id)
+        self.prepared.discard(session_id)
+        self.contexts.pop(session_id, None)
 
     def detached(self, params):
         session_id = params["sessionId"]
-        self.watched.discard(session_id)
-        self.prepared.discard(session_id)
-        for target_id in [target_id for target_id, attached in self.sessions.items() if attached == session_id]:
+        self.forget(session_id)
+        target_id = self.target_of(session_id)
+        if target_id is not None:
             del self.sessions[target_id]
 
-    async def report(self, session_id, payload):
+    def context_created(self, session_id, context):
+        details = context.get("auxData", {})
+        if details.get("isDefault") and details.get("frameId") == self.target_of(session_id) and context.get("origin") == self.origin:
+            self.contexts[session_id] = context["id"]
+
+    def context_destroyed(self, session_id, context_id):
+        if self.contexts.get(session_id) == context_id:
+            del self.contexts[session_id]
+
+    def contexts_cleared(self, session_id):
+        self.contexts.pop(session_id, None)
+
+    async def call_chat(self, session_id, context_id, function, argument):
+        await self.page.call("Runtime.evaluate", {"expression": frame_call(function, argument), "contextId": context_id}, session_id)
+
+    def accepts(self, session_id, binding):
+        return session_id in self.contexts and binding.get("executionContextId") == self.contexts[session_id]
+
+    async def report(self, session_id, context_id, payload):
         method, argument = chat_report(payload)
         if method is None:
-            if session_id in self.sessions.values():
-                await self.page.call("Runtime.evaluate", {"expression": frame_call(SET_SHOWN, self.shown)}, session_id)
-        elif session_id in self.watched:
+            await self.call_chat(session_id, context_id, SET_SHOWN, self.shown)
+        else:
             await self.page.call("Runtime.evaluate", {"expression": f"window.__teamsNgChat && window.__teamsNgChat.{method}({json.dumps(argument)})"})
 
     async def request(self, payload):
         function, argument = page_request(payload)
         if function == SET_SHOWN:
             self.shown = argument
-        for session_id in list(self.watched):
-            await self.page.call("Runtime.evaluate", {"expression": frame_call(function, argument)}, session_id)
+        for session_id, context_id in list(self.contexts.items()):
+            await self.call_chat(session_id, context_id, function, argument)
 
 
 async def start(page, url, script):
@@ -411,8 +437,15 @@ async def run(websocket_url, url):
                 frames.changed(message["params"]["targetInfo"])
             elif method == "Target.detachedFromTarget":
                 frames.detached(message["params"])
-            elif method == "Runtime.bindingCalled" and "sessionId" in message and message["params"].get("name") == REPORT_BINDING:
-                keep_in_background(frames.report(message["sessionId"], message["params"].get("payload", "")))
+            elif method == "Runtime.executionContextCreated" and "sessionId" in message:
+                frames.context_created(message["sessionId"], message["params"]["context"])
+            elif method == "Runtime.executionContextDestroyed" and "sessionId" in message:
+                frames.context_destroyed(message["sessionId"], message["params"].get("executionContextId"))
+            elif method == "Runtime.executionContextsCleared" and "sessionId" in message:
+                frames.contexts_cleared(message["sessionId"])
+            elif method == "Runtime.bindingCalled" and message["params"].get("name") == REPORT_BINDING and frames.accepts(message.get("sessionId"), message["params"]):
+                binding = message["params"]
+                keep_in_background(frames.report(message["sessionId"], binding["executionContextId"], binding.get("payload", "")))
             elif method == "Runtime.bindingCalled" and "sessionId" not in message and message["params"].get("name") == REQUEST_BINDING:
                 keep_in_background(frames.request(message["params"].get("payload", "")))
 

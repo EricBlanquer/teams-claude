@@ -230,11 +230,21 @@ class NgChatTest(unittest.TestCase):
     def info(self, target, url):
         return {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": target, "type": "iframe", "url": url}}}
 
-    def binding(self, name, payload, session=None):
+    def context(self, session, frame, context_id, origin, default=True):
+        return {"method": "Runtime.executionContextCreated", "sessionId": session, "params": {"context": {
+            "id": context_id, "origin": origin, "name": "", "auxData": {"isDefault": default, "type": "default", "frameId": frame},
+        }}}
+
+    def binding(self, name, payload, session=None, context=None):
         event = {"method": "Runtime.bindingCalled", "params": {"name": name, "payload": json.dumps(payload)}}
         if session:
             event["sessionId"] = session
+        if context is not None:
+            event["params"]["executionContextId"] = context
         return event
+
+    def shown(self, value):
+        return f"window.__teamsNgChatSetShown && window.__teamsNgChatSetShown({json.dumps(value)})"
 
     def test_every_new_frame_gets_the_watcher_before_it_runs_and_only_the_chat_frame_reaches_teams(self):
         app = ng_chat.app_url(self.origin + "/")
@@ -242,15 +252,18 @@ class NgChatTest(unittest.TestCase):
         state = {"kind": "state", "unread": 2, "title": "ngIstra - Conversations"}
         received, startup = self.serve_page(app, [
             (self.attach("calendar-session", "calendar"), prepare),
+            (self.context("calendar-session", "calendar", 5, "https://outlook.office.com"), []),
             (self.info("calendar", "https://outlook.office.com/hosted/calendar/view/week"), ["Runtime.removeBinding", "Runtime.disable", "Page.disable"]),
             (self.info("calendar", "https://outlook.office.com/hosted/calendar/view/day"), []),
             (self.attach("chat-session", "chat"), prepare),
-            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session"), ["Runtime.evaluate"]),
+            (self.context("chat-session", "chat", 12, self.origin), []),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session", 12), ["Runtime.evaluate"]),
             (self.info("chat", self.origin + "/"), []),
             (self.info("chat", self.origin + "/#/activity/lg"), []),
-            (self.binding(ng_chat.REPORT_BINDING, state, "calendar-session"), []),
             ({"method": "Page.loadEventFired", "sessionId": "chat-session", "params": {}}, []),
-            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session"), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REPORT_BINDING, state, "calendar-session", 5), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 13), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 12), ["Runtime.evaluate"]),
         ])
         self.assertEqual(startup[2]["params"], {"name": ng_chat.REQUEST_BINDING})
         self.assertEqual(startup[3]["params"], {
@@ -263,20 +276,56 @@ class NgChatTest(unittest.TestCase):
         self.assertEqual(received[5]["params"], {"name": ng_chat.REPORT_BINDING})
         self.assertEqual(received[10]["params"], {"name": ng_chat.REPORT_BINDING})
         self.assertEqual(received[11]["params"], {"source": ng_chat.frame_script(app)})
-        self.assertEqual(received[13]["params"], {"expression": "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(false)"})
+        self.assertEqual(received[13]["params"], {"expression": self.shown(False), "contextId": 12})
         self.assertNotIn("sessionId", received[14])
         self.assertEqual(received[14]["params"]["expression"],
                          'window.__teamsNgChat && window.__teamsNgChat.update({"unread": 2, "title": "ngIstra - Conversations"})')
 
-    def test_a_chat_frame_already_running_gets_the_watcher_at_once(self):
+    def test_only_the_main_chat_context_of_the_chat_frame_reaches_teams(self):
         app = ng_chat.app_url(self.origin + "/")
+        state = {"kind": "state", "unread": 1, "title": "NG"}
+        running = ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]
         received, _ = self.serve_page(app, [
-            (self.attach("calendar-session", "calendar", "https://outlook.office.com/hosted/calendar/view/week", False), []),
-            (self.attach("chat-session", "chat", self.origin + "/#/activity/lg/723", False), ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]),
+            (self.attach("chat-session", "chat", self.origin + "/", False), running),
+            (self.context("chat-session", "child-frame", 20, self.origin), []),
+            (self.context("chat-session", "chat", 21, self.origin, default=False), []),
+            (self.context("chat-session", "chat", 22, "https://other.centile.net"), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 20), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 21), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 22), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session"), []),
+            (self.context("chat-session", "chat", 23, self.origin), []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 23), ["Runtime.evaluate"]),
+            ({"method": "Runtime.executionContextDestroyed", "sessionId": "chat-session", "params": {"executionContextId": 23}}, []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 23), []),
+            (self.context("chat-session", "chat", 24, self.origin), []),
+            ({"method": "Runtime.executionContextsCleared", "sessionId": "chat-session", "params": {}}, []),
+            (self.binding(ng_chat.REPORT_BINDING, state, "chat-session", 24), []),
+            ({"method": "Page.loadEventFired", "params": {}}, ["Runtime.evaluate"]),
         ])
-        self.assertEqual(received[3]["params"], {"source": ng_chat.frame_script(app)})
         self.assertEqual(received[4]["params"], {"expression": ng_chat.frame_script(app)})
         self.assertEqual(received[4]["sessionId"], "chat-session")
+        self.assertIn("update", received[5]["params"]["expression"])
+        self.assertIn("installNgChat", received[6]["params"]["expression"])
+
+    def test_a_chat_frame_that_leaves_the_chat_loses_its_binding_and_gets_it_back_on_return(self):
+        app = ng_chat.app_url(self.origin + "/")
+        running = ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]
+        notification = {"kind": "notify", "id": 1, "title": "Spoofed"}
+        received, _ = self.serve_page(app, [
+            (self.attach("chat-session", "chat", self.origin + "/", False), running),
+            (self.context("chat-session", "chat", 12, self.origin), []),
+            (self.info("chat", "https://elsewhere.example.test/"), ["Runtime.removeBinding", "Runtime.disable", "Page.disable"]),
+            (self.context("chat-session", "chat", 13, "https://elsewhere.example.test"), []),
+            (self.binding(ng_chat.REPORT_BINDING, notification, "chat-session", 12), []),
+            (self.binding(ng_chat.REPORT_BINDING, notification, "chat-session", 13), []),
+            (self.binding(ng_chat.REQUEST_BINDING, {"shown": True}), []),
+            (self.info("chat", self.origin + "/"), running),
+            (self.context("chat-session", "chat", 14, self.origin), []),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session", 14), ["Runtime.evaluate"]),
+        ])
+        self.assertEqual(received[5]["params"], {"name": ng_chat.REPORT_BINDING})
+        self.assertEqual(received[13]["params"], {"expression": self.shown(True), "contextId": 14})
 
     def test_the_frame_script_only_watches_the_chat_origin(self):
         script = ng_chat.frame_script(ng_chat.app_url("https://NG.example.test:8443/app/"))
@@ -288,13 +337,14 @@ class NgChatTest(unittest.TestCase):
         notification = {"kind": "notify", "id": 3, "title": "Nicolas Coevoet", "body": "hello", "icon": ICON, "tag": "conversation-723", "conversation": "723"}
         received, _ = self.serve_page(app, [
             (self.attach("chat-session", "chat", self.origin + "/", False), ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]),
-            (self.binding(ng_chat.REPORT_BINDING, notification, "chat-session"), ["Runtime.evaluate"]),
-            (self.binding(ng_chat.REPORT_BINDING, {"kind": "close", "id": 3}, "chat-session"), ["Runtime.evaluate"]),
+            (self.context("chat-session", "chat", 12, self.origin), []),
+            (self.binding(ng_chat.REPORT_BINDING, notification, "chat-session", 12), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "close", "id": 3}, "chat-session", 12), ["Runtime.evaluate"]),
             (self.binding(ng_chat.REQUEST_BINDING, {"conversation": "723"}, "chat-session"), []),
             (self.binding(ng_chat.REQUEST_BINDING, {"conversation": "723"}), ["Runtime.evaluate"]),
             ({"method": "Target.detachedFromTarget", "params": {"sessionId": "chat-session"}}, []),
             (self.binding(ng_chat.REQUEST_BINDING, {"conversation": "723"}), []),
-            (self.binding(ng_chat.REPORT_BINDING, {"kind": "close", "id": 3}, "chat-session"), []),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "close", "id": 3}, "chat-session", 12), []),
             ({"method": "Page.loadEventFired", "params": {}}, ["Runtime.evaluate"]),
         ])
         notify = received[5]["params"]["expression"]
@@ -304,8 +354,10 @@ class NgChatTest(unittest.TestCase):
         self.assertEqual(shown, {key: value for key, value in notification.items() if key != "kind"})
         self.assertEqual(received[6]["params"]["expression"], "window.__teamsNgChat && window.__teamsNgChat.closeNotification(3)")
         self.assertEqual(received[7]["sessionId"], "chat-session")
-        self.assertEqual(received[7]["params"]["expression"],
-                         'window.__teamsNgChatShowConversation && window.__teamsNgChatShowConversation("723")')
+        self.assertEqual(received[7]["params"], {
+            "expression": 'window.__teamsNgChatShowConversation && window.__teamsNgChatShowConversation("723")',
+            "contextId": 12,
+        })
         self.assertIn("installNgChat", received[8]["params"]["expression"])
 
     def test_a_frame_gone_during_a_call_is_not_reported_as_a_failure(self):
@@ -356,18 +408,19 @@ class NgChatTest(unittest.TestCase):
             (self.binding(ng_chat.REQUEST_BINDING, {"shown": True}), []),
             ({"method": "Page.loadEventFired", "params": {}}, ["Runtime.evaluate"]),
             (self.attach("chat-session", "chat", self.origin + "/", False), running),
-            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session"), ["Runtime.evaluate"]),
+            (self.context("chat-session", "chat", 12, self.origin), []),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session", 12), ["Runtime.evaluate"]),
             (self.binding(ng_chat.REQUEST_BINDING, {"shown": False}), ["Runtime.evaluate"]),
-            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session"), ["Runtime.evaluate"]),
-            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "unknown-session"), []),
+            (self.context("chat-session", "chat", 15, self.origin), []),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "chat-session", 15), ["Runtime.evaluate"]),
+            (self.binding(ng_chat.REPORT_BINDING, {"kind": "ready"}, "unknown-session", 12), []),
             (self.binding(ng_chat.REQUEST_BINDING, {"shown": "yes"}), []),
             ({"method": "Page.loadEventFired", "params": {}}, ["Runtime.evaluate"]),
         ])
-        shown = [message["params"]["expression"] for message in received[6:9]]
-        self.assertEqual(shown, [
-            "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(true)",
-            "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(false)",
-            "window.__teamsNgChatSetShown && window.__teamsNgChatSetShown(false)",
+        self.assertEqual([message["params"] for message in received[6:9]], [
+            {"expression": self.shown(True), "contextId": 12},
+            {"expression": self.shown(False), "contextId": 12},
+            {"expression": self.shown(False), "contextId": 15},
         ])
         self.assertEqual([message["sessionId"] for message in received[6:9]], ["chat-session"] * 3)
 
