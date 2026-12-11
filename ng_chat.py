@@ -3,11 +3,14 @@
 import argparse
 import asyncio
 import base64
+import configparser
 import contextlib
 import http.client
 import json
 import os
 import re
+import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -29,6 +32,9 @@ REQUEST_BINDING = "__teamsNgChatRequest"
 SHOW_CONVERSATION = "__teamsNgChatShowConversation"
 SET_SHOWN = "__teamsNgChatSetShown"
 OPEN_WINDOW = "openWindow"
+FIREFOX_EXECUTABLES = {"firefox", "firefox-bin", "firefox-esr", "librewolf"}
+CHROME_EXECUTABLES = {"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "vivaldi"}
+DESKTOP_URL_FIELDS = {"%u", "%U", "%f", "%F"}
 MAX_TITLE_LENGTH = 200
 MAX_BODY_LENGTH = 1000
 MAX_TAG_LENGTH = 100
@@ -209,6 +215,32 @@ def page_request(payload):
 
 def frame_call(function, argument):
     return f"window.{function} && window.{function}({json.dumps(argument)})"
+
+
+def open_browser_window(url):
+    browser = webbrowser.get()
+    if isinstance(browser, webbrowser.GenericBrowser):
+        desktop = subprocess.run(["xdg-settings", "get", "default-web-browser"], check=True, capture_output=True, text=True, timeout=5).stdout.strip()
+        if not desktop or Path(desktop).name != desktop:
+            raise webbrowser.Error("The default browser has no valid desktop entry")
+        roots = [os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local/share"))]
+        roots.extend(os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(os.pathsep))
+        entry = configparser.ConfigParser(interpolation=None)
+        for root in roots:
+            path = Path(root) / "applications" / desktop
+            if path.is_file():
+                entry.read(path, encoding="utf-8")
+                break
+        command = shlex.split(entry.get("Desktop Entry", "Exec", fallback=""))
+        executable = Path(command[0]).name if command else ""
+        if executable in FIREFOX_EXECUTABLES:
+            browser = webbrowser.Mozilla(command[0])
+        elif executable in CHROME_EXECUTABLES:
+            browser = webbrowser.Chrome(command[0])
+        else:
+            raise webbrowser.Error("The default browser has no supported window command")
+        browser.remote_args = [argument for argument in command[1:] if argument not in DESKTOP_URL_FIELDS] + browser.remote_args
+    return browser.open(url, new=1)
 
 
 def keep_in_background(awaitable):
@@ -412,8 +444,8 @@ class ChatFrames:
         function, argument = page_request(payload)
         if function == OPEN_WINDOW:
             try:
-                opened = await asyncio.to_thread(webbrowser.open, self.url, new=1)
-            except (OSError, webbrowser.Error) as ex:
+                opened = await asyncio.to_thread(open_browser_window, self.url)
+            except (OSError, webbrowser.Error, subprocess.SubprocessError, configparser.Error, ValueError) as ex:
                 log(f"Could not open the myIstra NG browser window: {ex}")
                 opened = False
             await update_view(self.page, "windowOpened", opened)

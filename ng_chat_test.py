@@ -3,8 +3,11 @@ import base64
 import http.server
 import json
 import socket
+import subprocess
+import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import websockets
@@ -233,20 +236,42 @@ class NgChatTest(unittest.TestCase):
 
     def test_opening_a_window_uses_only_the_configured_url_and_reports_the_result(self):
         for opened in (True, False):
-            with mock.patch("ng_chat.webbrowser.open", return_value=opened) as browser:
+            with mock.patch("ng_chat.open_browser_window", return_value=opened) as browser:
                 received, _ = self.serve_page(self.origin + "/", [
                     (self.binding(ng_chat.REQUEST_BINDING, {"openWindow": True, "url": "https://untrusted.test/"}), ["Runtime.evaluate"]),
                     (self.binding(ng_chat.REQUEST_BINDING, {"openWindow": True}, "other-frame"), []),
                 ])
-                browser.assert_called_once_with(self.origin + "/", new=1)
+                browser.assert_called_once_with(self.origin + "/")
                 self.assertIn(f"windowOpened({json.dumps(opened)})", received[0]["params"]["expression"])
 
     def test_a_browser_launch_error_is_reported_without_stopping_the_chat(self):
-        with mock.patch("ng_chat.webbrowser.open", side_effect=OSError("No browser")):
+        with mock.patch("ng_chat.open_browser_window", side_effect=OSError("No browser")):
             received, _ = self.serve_page(self.origin + "/", [
                 (self.binding(ng_chat.REQUEST_BINDING, {"openWindow": True}), ["Runtime.evaluate"]),
             ])
         self.assertIn("windowOpened(false)", received[0]["params"]["expression"])
+
+    def test_a_browser_with_native_window_support_is_used_directly(self):
+        browser = mock.Mock()
+        with mock.patch("ng_chat.webbrowser.get", return_value=browser):
+            ng_chat.open_browser_window(self.origin)
+        browser.open.assert_called_once_with(self.origin, new=1)
+
+    def test_a_custom_default_browser_entry_opens_a_window_instead_of_an_xdg_open_tab(self):
+        for executable, flag in (("/usr/lib/firefox/firefox-bin", "-new-window"), ("/usr/bin/chromium", "--new-window")):
+            with tempfile.TemporaryDirectory() as directory:
+                applications = Path(directory) / "applications"
+                applications.mkdir()
+                desktop = "userapp-browser.desktop"
+                (applications / desktop).write_text(f'[Desktop Entry]\nExec={executable} --profile "Profile One" %u\n', encoding="utf-8")
+                result = subprocess.CompletedProcess([], 0, stdout=desktop + "\n")
+                generic = ng_chat.webbrowser.BackgroundBrowser("xdg-open")
+                with mock.patch.dict(ng_chat.os.environ, {"XDG_DATA_HOME": directory}), \
+                        mock.patch("ng_chat.webbrowser.get", return_value=generic), \
+                        mock.patch("ng_chat.subprocess.run", return_value=result), \
+                        mock.patch.object(ng_chat.webbrowser.UnixBrowser, "_invoke", return_value=True) as launch:
+                    self.assertTrue(ng_chat.open_browser_window(self.origin))
+                self.assertEqual(launch.call_args.args[0], ["--profile", "Profile One", flag, self.origin])
 
     def attach(self, session, target, url="", waiting=True):
         return {"method": "Target.attachedToTarget", "params": {
