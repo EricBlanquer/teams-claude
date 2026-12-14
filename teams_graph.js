@@ -147,7 +147,8 @@
     var CANCEL_BUTTON_STYLES = BUTTON_STYLES + 'border:1px solid #8a8886;background:#ffffff;color:#242424;';
     var SEND_BUTTON_STYLES = BUTTON_STYLES + 'border:1px solid #5b5fc7;background:#5b5fc7;color:#ffffff;';
     var PREVIEW_POLICY = "default-src 'none'; style-src 'unsafe-inline'";
-    var PREVIEW_STYLES = 'html{height:100%}html:focus-within{outline:2px solid #5b5fc7;outline-offset:-2px}' +
+    var PREVIEW_STYLES = 'html{height:100%}' +
+        'html:focus-within::after{content:"";position:fixed;inset:0;border:2px solid #5b5fc7;pointer-events:none}' +
         'body{box-sizing:border-box;min-height:100%;margin:0;padding:12px;background:#ffffff;color:#242424;' +
         'font:14px/1.4286 "Segoe UI",system-ui,sans-serif;overflow-wrap:anywhere}body:focus{outline:none}' +
         'p,div,ul,ol,li,table{margin-top:0;margin-bottom:0}ul,ol{padding-left:26px}' +
