@@ -273,15 +273,15 @@ class NgChatTest(unittest.TestCase):
                     self.assertTrue(ng_chat.open_browser_window(self.origin))
                 self.assertEqual(launch.call_args.args[0], ["--profile", "Profile One", flag, self.origin])
 
-    def attach(self, session, target, url="", waiting=True):
+    def attach(self, session, target, url="", waiting=True, kind=ng_chat.FRAME_TYPE):
         return {"method": "Target.attachedToTarget", "params": {
             "sessionId": session,
-            "targetInfo": {"targetId": target, "type": "iframe", "url": url},
+            "targetInfo": {"targetId": target, "type": kind, "url": url},
             "waitingForDebugger": waiting,
         }}
 
-    def info(self, target, url):
-        return {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": target, "type": "iframe", "url": url}}}
+    def info(self, target, url, kind=ng_chat.FRAME_TYPE):
+        return {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": target, "type": kind, "url": url}}}
 
     def context(self, session, frame, context_id, origin, default=True):
         return {"method": "Runtime.executionContextCreated", "sessionId": session, "params": {"context": {
@@ -323,7 +323,7 @@ class NgChatTest(unittest.TestCase):
             "autoAttach": True,
             "waitForDebuggerOnStart": True,
             "flatten": True,
-            "filter": [{"type": "iframe"}, {"exclude": True}],
+            "filter": ng_chat.EVERY_TARGET,
         })
         self.assertEqual([message["sessionId"] for message in received[:14]], ["calendar-session"] * 8 + ["chat-session"] * 6)
         self.assertEqual(received[5]["params"], {"name": ng_chat.REPORT_BINDING})
@@ -333,6 +333,22 @@ class NgChatTest(unittest.TestCase):
         self.assertNotIn("sessionId", received[14])
         self.assertEqual(received[14]["params"]["expression"],
                          'window.__teamsNgChat && window.__teamsNgChat.update({"unread": 2, "uncounted": false, "title": "ngIstra - Conversations"})')
+
+    def test_a_worker_or_worklet_paused_at_its_start_runs_and_is_left_alone(self):
+        app = ng_chat.app_url(self.origin + "/")
+        running = ["Page.enable", "Runtime.enable", "Runtime.addBinding", "Page.addScriptToEvaluateOnNewDocument", "Runtime.evaluate"]
+        received, _ = self.serve_page(app, [
+            (self.attach("call-session", "call", ng_chat.TEAMS_ORIGIN + "/v2/worker/webrtc.js", kind="worker"), ["Runtime.runIfWaitingForDebugger", "Target.detachFromTarget"]),
+            (self.attach("audio-session", "audio", ng_chat.TEAMS_ORIGIN + "/", False, kind="worklet"), ["Target.detachFromTarget"]),
+            (self.info("call", self.origin + "/", kind="worker"), []),
+            ({"method": "Target.detachedFromTarget", "params": {"sessionId": "call-session"}}, []),
+            (self.attach("chat-session", "chat", self.origin + "/", False), running),
+        ])
+        self.assertEqual(received[0]["sessionId"], "call-session")
+        self.assertEqual(received[1]["params"], {"sessionId": "call-session"})
+        self.assertNotIn("sessionId", received[1])
+        self.assertEqual(received[2]["params"], {"sessionId": "audio-session"})
+        self.assertEqual([message["sessionId"] for message in received[3:]], ["chat-session"] * 5)
 
     def test_only_the_main_chat_context_of_the_chat_frame_reaches_teams(self):
         app = ng_chat.app_url(self.origin + "/")

@@ -64,6 +64,8 @@ GONE_SESSION_CODE = -32001
 PAGE_EVENTS = {"Fetch.requestPaused", "Page.loadEventFired"}
 FRAME_DOMAINS_ENABLE = ("Page.enable", "Runtime.enable")
 FRAME_DOMAINS_DISABLE = ("Runtime.disable", "Page.disable")
+FRAME_TYPE = "iframe"
+EVERY_TARGET = [{}]
 BACKGROUND_TASKS = set()
 
 
@@ -353,6 +355,14 @@ async def prepare_frame(page, session_id, script):
         await page.call("Runtime.runIfWaitingForDebugger", {}, session_id)
 
 
+async def let_target_run(page, session_id, waiting):
+    try:
+        if waiting:
+            await page.call("Runtime.runIfWaitingForDebugger", {}, session_id)
+    finally:
+        await page.call("Target.detachFromTarget", {"sessionId": session_id})
+
+
 async def release_frame(page, session_id):
     await page.call("Runtime.removeBinding", {"name": REPORT_BINDING}, session_id)
     for method in FRAME_DOMAINS_DISABLE:
@@ -382,6 +392,9 @@ class ChatFrames:
     def attached(self, params):
         target = params["targetInfo"]
         session_id = params["sessionId"]
+        if target["type"] != FRAME_TYPE:
+            keep_in_background(let_target_run(self.page, session_id, params.get("waitingForDebugger")))
+            return
         self.sessions[target["targetId"]] = session_id
         if params.get("waitingForDebugger"):
             self.prepared.add(session_id)
@@ -464,7 +477,7 @@ async def start(page, url, script):
         "autoAttach": True,
         "waitForDebuggerOnStart": True,
         "flatten": True,
-        "filter": [{"type": "iframe"}, {"exclude": True}],
+        "filter": EVERY_TARGET,
     })
     await inject(page, script)
 
