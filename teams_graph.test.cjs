@@ -2825,7 +2825,7 @@ function headerToolbar(env) {
     return toolbar;
 }
 
-const DELETED_TOGGLE = 'teams-assistant-deleted-toggle';
+const KEPT_TOGGLE = 'teams-assistant-kept-toggle';
 
 function toggleState(button) {
     return [button.getAttribute('aria-label'), button.getAttribute('aria-pressed'), button.title, button.textContent];
@@ -2839,27 +2839,27 @@ test('a button of the conversation header hides or shows the deleted messages, a
     const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
     await refreshPane(env);
     const button = toolbar.children[0];
-    assert.equal(button.id, DELETED_TOGGLE);
+    assert.equal(button.id, KEPT_TOGGLE);
     assert.deepEqual([button.tagName, button.type], ['BUTTON', 'button']);
-    assert.deepEqual(toggleState(button), ['Messages supprimés (2)', 'true', 'Masquer les messages supprimés', '2']);
+    assert.deepEqual(toggleState(button), ['Messages supprimés et versions précédentes (2)', 'true', 'Masquer les messages supprimés et les versions précédentes', '2']);
     const [icon] = button.children;
-    assert.deepEqual([icon.tagName, icon.getAttribute('aria-hidden'), icon.children[1].getAttribute('class')], ['SVG', 'true', 'teams-assistant-deleted-toggle-slash']);
+    assert.deepEqual([icon.tagName, icon.getAttribute('aria-hidden'), icon.children[1].getAttribute('class')], ['SVG', 'true', 'teams-assistant-kept-toggle-slash']);
     const styles = env.document.getElementById('teams-assistant-thread-styles').textContent;
-    assert.match(styles, /#teams-assistant-deleted-toggle\[aria-pressed="true"\] \.teams-assistant-deleted-toggle-slash\{display:none\}/);
-    assert.match(styles, /#teams-assistant-deleted-toggle:hover\{.*#teams-assistant-deleted-toggle:focus-visible\{outline:2px solid .*#teams-assistant-deleted-toggle:disabled\{/);
+    assert.match(styles, /#teams-assistant-kept-toggle\[aria-pressed="true"\] \.teams-assistant-kept-toggle-slash\{display:none\}/);
+    assert.match(styles, /#teams-assistant-kept-toggle:hover\{.*#teams-assistant-kept-toggle:focus-visible\{outline:2px solid .*#teams-assistant-kept-toggle:disabled\{/);
     const blocks = () => runway.children.filter(child => child.hasAttribute(DELETED_ATTRIBUTE));
     assert.deepEqual(blocks().map(block => !!block.hidden), [false, false]);
     button.dispatch('click');
     assert.deepEqual(blocks().map(block => block.hidden), [true, true]);
-    assert.deepEqual(toggleState(button), ['Messages supprimés (2)', 'false', 'Afficher les messages supprimés', '2']);
-    assert.deepEqual(env.writes, [['teams-assistant-deleted-messages-hidden', '1']]);
+    assert.deepEqual(toggleState(button), ['Messages supprimés et versions précédentes (2)', 'false', 'Afficher les messages supprimés et les versions précédentes', '2']);
+    assert.deepEqual(env.writes, [['teams-assistant-kept-messages-hidden', '1']]);
     await refreshPane(env);
     assert.equal(toolbar.children[0], button);
     assert.deepEqual(blocks().map(block => block.hidden), [true, true]);
     button.dispatch('click');
     assert.deepEqual(blocks().map(block => block.hidden), [false, false]);
-    assert.deepEqual(toggleState(button), ['Messages supprimés (2)', 'true', 'Masquer les messages supprimés', '2']);
-    assert.deepEqual(env.writes.slice(1), [['teams-assistant-deleted-messages-hidden', null]]);
+    assert.deepEqual(toggleState(button), ['Messages supprimés et versions précédentes (2)', 'true', 'Masquer les messages supprimés et les versions précédentes', '2']);
+    assert.deepEqual(env.writes.slice(1), [['teams-assistant-kept-messages-hidden', null]]);
     const frame = loadFrame(env, blocks()[0], 30);
     frame.style.height = '0px';
     await settle();
@@ -2870,14 +2870,14 @@ test('a button of the conversation header hides or shows the deleted messages, a
 
 test('the deleted messages stay hidden after a reload when they were hidden, and the button follows the header Teams redraws', async () => {
     const deleted = {deletetime: String(NOW_MS)};
-    const env = environment({storage: [['teams-assistant-deleted-messages-hidden', '1']], routes: Object.fromEntries([messageRoute('1796000000250', deleted)])});
+    const env = environment({storage: [['teams-assistant-kept-messages-hidden', '1']], routes: Object.fromEntries([messageRoute('1796000000250', deleted)])});
     env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250')]);
     const first = headerToolbar(env);
     const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
     await refreshPane(env);
     const block = runway.children.find(child => child.hasAttribute(DELETED_ATTRIBUTE));
     assert.equal(block.hidden, true);
-    assert.deepEqual(toggleState(first.children[0]), ['Messages supprimés (1)', 'false', 'Afficher les messages supprimés', '1']);
+    assert.deepEqual(toggleState(first.children[0]), ['Messages supprimés et versions précédentes (1)', 'false', 'Afficher les messages supprimés et les versions précédentes', '1']);
     const frame = loadFrame(env, block, 0);
     assert.equal(frame.style.height, '0px');
     frame.contentDocument.documentElement.scrollHeight = 48;
@@ -2888,28 +2888,57 @@ test('the deleted messages stay hidden after a reload when they were hidden, and
     first.remove();
     const second = headerToolbar(env);
     await refreshPane(env);
-    assert.deepEqual([second.children.length, second.children[0].id, first.children.length], [2, DELETED_TOGGLE, 1]);
-    assert.equal(env.document.getElementById(DELETED_TOGGLE), second.children[0]);
+    assert.deepEqual([second.children.length, second.children[0].id, first.children.length], [2, KEPT_TOGGLE, 1]);
+    assert.equal(env.document.getElementById(KEPT_TOGGLE), second.children[0]);
     await settle();
     env.reinstall();
     await settle();
-    assert.deepEqual([second.children.length, second.children[0].id], [2, DELETED_TOGGLE]);
+    assert.deepEqual([second.children.length, second.children[0].id], [2, KEPT_TOGGLE]);
     assert.equal(runway.children.find(child => child.hasAttribute(DELETED_ATTRIBUTE)).hidden, true);
 });
 
-test('the header has no deleted messages button in a conversation without deleted message or outside a chat', async () => {
+test('the header has no button in a conversation without deleted or edited message, or outside a chat', async () => {
     const env = environment({routes: Object.fromEntries([messageRoute('1796000000250', {deletetime: String(NOW_MS)})])});
     env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250')]);
     const toolbar = headerToolbar(env);
     const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
     await refreshPane(env);
-    assert.equal(toolbar.children[0].id, DELETED_TOGGLE);
+    assert.equal(toolbar.children[0].id, KEPT_TOGGLE);
     runway.parent.remove();
     messagePane(env, ['1796000000400', '1796000000500'], '19:other@unq.gbl.spaces');
     await refreshPane(env);
     assert.deepEqual(toolbar.children.map(child => child.id ?? null), [null]);
     env.document.body.children.filter(child => child !== toolbar).forEach(child => child.remove());
     await refreshPane(env);
-    assert.equal(env.document.getElementById(DELETED_TOGGLE), null);
+    assert.equal(env.document.getElementById(KEPT_TOGGLE), null);
+});
+
+test('the header button also hides or shows the previous versions of the edited messages, alone in a chat without deleted message', async () => {
+    const env = environment();
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000200', {content: '<p>b</p>', versions: historyVersions([[NOW_MS, '<p>a</p>'], [NOW_MS + 1000, '<p>b</p>']])})]);
+    const toolbar = headerToolbar(env);
+    const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
+    await refreshPane(env);
+    const history = runway.children[1];
+    assert.equal(history.getAttribute('data-teams-assistant-history'), '1796000000200;2');
+    const button = toolbar.children[0];
+    assert.deepEqual(toggleState(button), ['Messages supprimés et versions précédentes (1)', 'true', 'Masquer les messages supprimés et les versions précédentes', '1']);
+    button.dispatch('click');
+    assert.equal(history.hidden, true);
+    history.children[0].children[0].dispatch('click');
+    const frame = loadFrame(env, history, 0);
+    frame.contentDocument.documentElement.scrollHeight = 36;
+    button.dispatch('click');
+    assert.deepEqual([history.hidden, frame.style.height], [false, '36px']);
+});
+
+test('the previous versions are hidden from the start when the choice was to hide them', async () => {
+    const env = environment({storage: [['teams-assistant-kept-messages-hidden', '1']]});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000200', {content: '<p>b</p>', versions: historyVersions([[NOW_MS, '<p>a</p>'], [NOW_MS + 1000, '<p>b</p>']])})]);
+    const toolbar = headerToolbar(env);
+    const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
+    await refreshPane(env);
+    assert.deepEqual([runway.children[1].getAttribute('data-teams-assistant-history'), runway.children[1].hidden], ['1796000000200;2', true]);
+    assert.equal(toolbar.children[0].getAttribute('aria-pressed'), 'false');
 });
 
