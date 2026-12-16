@@ -96,14 +96,33 @@
     var ATTACHED_FILE_PREFIX = '\uD83D\uDCCE ';
     var HISTORY_ATTRIBUTE = 'data-teams-assistant-history';
     var HISTORY_BUTTON_CLASS = 'teams-assistant-history-toggle';
-    var HISTORY_STYLE_ID = 'teams-assistant-history-styles';
     var HISTORY_LABEL = 'Versions pr\u00E9c\u00E9dentes';
     var HISTORY_VERSION_LABEL = 'Version du ';
-    var HISTORY_STYLES = '.' + HISTORY_BUTTON_CLASS + '{background:none;border:0;border-radius:2px;margin:0;padding:2px 0;' +
+    var DELETED_TOGGLE_ID = 'teams-assistant-deleted-toggle';
+    var DELETED_TOGGLE_SLASH_CLASS = 'teams-assistant-deleted-toggle-slash';
+    var DELETED_TOGGLE_LABEL = 'Messages supprim\u00E9s';
+    var DELETED_TOGGLE_HIDE = 'Masquer les messages supprim\u00E9s';
+    var DELETED_TOGGLE_SHOW = 'Afficher les messages supprim\u00E9s';
+    var DELETED_TOGGLE_ICON = 'M4 5.5h12M8 5.5V4h4v1.5M5.5 5.5l.7 10.5h7.6l.7-10.5M8.5 8.5v5M11.5 8.5v5';
+    var DELETED_TOGGLE_SLASH = 'M3 3l14 14';
+    var DELETED_HIDDEN_KEY = 'teams-assistant-deleted-messages-hidden';
+    var DELETED_HIDDEN_VALUE = '1';
+    var HEADER_TOOLBAR_SELECTOR = '[data-tid="entity-header-toolbar"]';
+    var SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+    var THREAD_STYLE_ID = 'teams-assistant-thread-styles';
+    var THREAD_STYLES = '.' + HISTORY_BUTTON_CLASS + '{background:none;border:0;border-radius:2px;margin:0;padding:2px 0;' +
         'font:inherit;font-size:12px;color:var(--colorBrandForegroundLink,#7f85f5);cursor:pointer}' +
         '.' + HISTORY_BUTTON_CLASS + ':hover{color:var(--colorBrandForegroundLinkHover,#9299f7);text-decoration:underline}' +
         '.' + HISTORY_BUTTON_CLASS + ':focus-visible{outline:2px solid var(--colorStrokeFocus2,#ffffff);outline-offset:1px}' +
-        '.' + HISTORY_BUTTON_CLASS + ':disabled{color:var(--colorNeutralForegroundDisabled,#5c5c5c);cursor:default;text-decoration:none}';
+        '.' + HISTORY_BUTTON_CLASS + ':disabled{color:var(--colorNeutralForegroundDisabled,#5c5c5c);cursor:default;text-decoration:none}' +
+        '#' + DELETED_TOGGLE_ID + '{display:inline-flex;align-items:center;gap:4px;height:32px;min-width:32px;margin:0 4px 0 0;padding:0 6px;' +
+        'background:transparent;border:0;border-radius:var(--borderRadiusMedium,4px);font:inherit;font-size:12px;' +
+        'color:var(--colorNeutralForeground2,#d6d6d6);cursor:pointer}' +
+        '#' + DELETED_TOGGLE_ID + '[aria-pressed="false"]{color:var(--colorNeutralForeground4,#999999)}' +
+        '#' + DELETED_TOGGLE_ID + '[aria-pressed="true"] .' + DELETED_TOGGLE_SLASH_CLASS + '{display:none}' +
+        '#' + DELETED_TOGGLE_ID + ':hover{background:var(--colorSubtleBackgroundHover,#3d3d3d);color:var(--colorNeutralForeground2Hover,#ffffff)}' +
+        '#' + DELETED_TOGGLE_ID + ':focus-visible{outline:2px solid var(--colorStrokeFocus2,#ffffff);outline-offset:-2px}' +
+        '#' + DELETED_TOGGLE_ID + ':disabled{background:transparent;color:var(--colorNeutralForegroundDisabled,#5c5c5c);cursor:default}';
     var TRANSPARENT_COLOR = /^(transparent|rgba\(0, 0, 0, 0\))$/;
     var MESSAGE_TOOLTIP_SHOW_DELAY_MS = 400;
     var MESSAGE_TOOLTIP_HIDE_DELAY_MS = 200;
@@ -1873,16 +1892,18 @@
         return container;
     }
 
-    function installHistoryStyles() {
-        if (document.getElementById(HISTORY_STYLE_ID)) return;
-        var style = document.createElement('style');
-        style.id = HISTORY_STYLE_ID;
-        style.textContent = HISTORY_STYLES;
-        document.head.append(style);
+    function installThreadStyles() {
+        var style = document.getElementById(THREAD_STYLE_ID);
+        if (!style) {
+            style = document.createElement('style');
+            style.id = THREAD_STYLE_ID;
+            document.head.append(style);
+        }
+        if (style.textContent !== THREAD_STYLES) style.textContent = THREAD_STYLES;
     }
 
     function historyToggle(previous, look, urls) {
-        installHistoryStyles();
+        installThreadStyles();
         var container = pageElement('div', 'padding:2px 0 0;');
         var button = pageElement('button', '', HISTORY_LABEL + ' (' + previous.length + ')');
         button.type = 'button';
@@ -1974,6 +1995,7 @@
             }
             look = look || deletedMessageLook(runway);
             var entry = deletedMessageBlock(record, look);
+            entry.block.hidden = state.hidden;
             state.blocks.set(record.id, entry);
             var reference = precedingMessage(runway, id);
             if (reference.nextElementSibling && reference.nextElementSibling.hasAttribute(HISTORY_ATTRIBUTE)) reference = reference.nextElementSibling;
@@ -1984,12 +2006,74 @@
         });
     }
 
+    function svgElement(tag, attributes) {
+        var node = document.createElementNS(SVG_NAMESPACE, tag);
+        Object.keys(attributes).forEach(function(name) { node.setAttribute(name, attributes[name]); });
+        return node;
+    }
+
+    function deletedToggleIcon() {
+        var icon = svgElement('svg', {width: '20', height: '20', viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.3', 'stroke-linecap': 'round', 'aria-hidden': 'true'});
+        icon.append(svgElement('path', {d: DELETED_TOGGLE_ICON}), svgElement('path', {d: DELETED_TOGGLE_SLASH, class: DELETED_TOGGLE_SLASH_CLASS}));
+        return icon;
+    }
+
+    function hiddenDeletedMessages() {
+        return localStorage.getItem(DELETED_HIDDEN_KEY) === DELETED_HIDDEN_VALUE;
+    }
+
+    function updateDeletedToggle(state) {
+        var count = String(state.records.length);
+        state.toggle.setAttribute('aria-label', DELETED_TOGGLE_LABEL + ' (' + count + ')');
+        state.toggle.setAttribute('aria-pressed', String(!state.hidden));
+        state.toggle.title = state.hidden ? DELETED_TOGGLE_SHOW : DELETED_TOGGLE_HIDE;
+        var counter = state.toggle.querySelector('span');
+        if (counter.textContent !== count) counter.textContent = count;
+    }
+
+    function deletedToggle(state) {
+        installThreadStyles();
+        var button = pageElement('button', '');
+        button.id = DELETED_TOGGLE_ID;
+        button.type = 'button';
+        button.append(deletedToggleIcon(), pageElement('span', ''));
+        button.addEventListener('click', function() {
+            state.hidden = !state.hidden;
+            if (state.hidden) localStorage.setItem(DELETED_HIDDEN_KEY, DELETED_HIDDEN_VALUE);
+            else localStorage.removeItem(DELETED_HIDDEN_KEY);
+            state.blocks.forEach(function(entry) { entry.block.hidden = state.hidden; });
+            updateDeletedToggle(state);
+        });
+        return button;
+    }
+
+    function dropDeletedToggle(state) {
+        if (state.toggle) state.toggle.remove();
+        state.toggle = null;
+    }
+
+    function placeDeletedToggle(state) {
+        var toolbar = document.querySelector(HEADER_TOOLBAR_SELECTOR);
+        if (!toolbar || !state.records.length) {
+            dropDeletedToggle(state);
+            return;
+        }
+        if (!state.toggle || state.toggle.parentElement !== toolbar) {
+            dropDeletedToggle(state);
+            state.toggle = deletedToggle(state);
+            toolbar.prepend(state.toggle);
+        }
+        updateDeletedToggle(state);
+    }
+
     async function refreshDeletedMessages(state) {
         var runway = document.querySelector(MESSAGE_RUNWAY_SELECTOR);
         var conversation = runway ? displayedChat() : null;
         var displayed = conversation ? displayedMessages(runway) : [];
         if (!displayed.length) {
             state.signature = null;
+            state.records = [];
+            dropDeletedToggle(state);
             Array.from(state.blocks.keys()).forEach(function(id) { dropDeletedMessage(state, id); });
             Array.from(state.histories.keys()).forEach(function(id) { dropBlock(state.histories, id); });
             return;
@@ -2008,6 +2092,7 @@
         }
         placeDeletedMessages(state, runway, state.records);
         placeHistory(state, runway, displayed, state.edited);
+        placeDeletedToggle(state);
     }
 
     function refreshKeptMessages(state) {
@@ -2045,12 +2130,15 @@
     function installDeletedMessages() {
         var state = window[DELETED_MESSAGES_STATE];
         if (state && state.observer) state.observer.disconnect();
+        if (state) dropDeletedToggle(state);
         if (!state || state.format !== DELETED_MESSAGES_FORMAT) {
             [DELETED_MESSAGE_ATTRIBUTE, HISTORY_ATTRIBUTE].forEach(function(attribute) {
                 Array.from(document.querySelectorAll('[' + attribute + ']')).forEach(function(block) { block.remove(); });
             });
             state = {format: DELETED_MESSAGES_FORMAT, deleted: new Set(), blocks: new Map(), histories: new Map(), records: [], edited: [], signature: null};
         }
+        state.hidden = hiddenDeletedMessages();
+        state.blocks.forEach(function(entry) { entry.block.hidden = state.hidden; });
         state.observer = new MutationObserver(function() { scheduleDeletedMessages(state); });
         state.observer.observe(document.body, {childList: true, subtree: true});
         window[DELETED_MESSAGES_STATE] = state;

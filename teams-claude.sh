@@ -217,7 +217,7 @@ echo "Injecting terminal panel..."
 # Inject via Chrome DevTools Protocol
 # Strategy: load xterm.js and fit addon via Runtime.evaluate (bypasses CSP),
 # then inject the terminal UI code.
-python3 - "$PAGE_WS" "$SCRIPT_DIR" << 'PYEOF'
+python3 -u - "$PAGE_WS" "$SCRIPT_DIR" << 'PYEOF'
 import json
 import asyncio
 import sys
@@ -250,12 +250,12 @@ fit_js = download(FIT_ADDON_URL)
 web_links_js = download(WEB_LINKS_ADDON_URL)
 print("Downloaded xterm.js + addons + CSS")
 
-with open(os.path.join(TEAMS_DIR, "terminal.js"), encoding="utf-8") as terminal_file:
-    TERMINAL_JS = terminal_file.read()
-
 sys.path.insert(0, TEAMS_DIR)
 import teams_graph
-TEAMS_GRAPH_JS = teams_graph.page_script()
+
+def terminal_script():
+    with open(os.path.join(TEAMS_DIR, "terminal.js"), encoding="utf-8") as terminal_file:
+        return terminal_file.read()
 
 CLIPBOARD_FIX_JS = r"""
 (function installTeamsClipboardFix() {
@@ -572,7 +572,7 @@ async def inject():
 
         # 4. Inject terminal UI
         print("Injecting terminal UI...")
-        final_js = TERMINAL_JS.replace("__TEAMS_DIR__", TEAMS_DIR)
+        final_js = terminal_script().replace("__TEAMS_DIR__", TEAMS_DIR)
         final_js = final_js.replace("__USER_HOME__", os.path.expanduser("~"))
         final_js = final_js.replace("__TERMINAL_PORT__", os.environ.get("TEAMS_TERMINAL_PORT", "3001"))
         final_js = final_js.replace("__THREAD_SESSIONS__", "0" if os.environ.get("TEAMS_CLAUDE_THREAD_SESSIONS") == "0" else "1")
@@ -585,7 +585,7 @@ async def inject():
 
         # 4b. Record the conversation displayed whenever the user submits a request in the terminal
         print("Injecting request conversation capture...")
-        result = await evaluate(ws, TEAMS_GRAPH_JS)
+        result = await evaluate(ws, teams_graph.page_script())
         if "exceptionDetails" in result.get("result", {}):
             desc = result["result"]["exceptionDetails"].get("exception", {}).get("description", "unknown")
             print("Request conversation capture injection failed:", desc)

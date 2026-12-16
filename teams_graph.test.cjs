@@ -182,6 +182,11 @@ class FakeElement {
         });
     }
 
+    prepend(node) {
+        node.parent = this;
+        this.children.unshift(node);
+    }
+
     replaceWith(node) {
         this.before(node);
         this.remove();
@@ -566,6 +571,7 @@ function environment({
             key: index => entries[index][0],
             getItem: key => (entries.find(entry => entry[0] === key) || [])[1] ?? null,
             setItem: (...args) => writes.push(args),
+            removeItem: key => writes.push([key, null]),
         },
         document: {
             cookie,
@@ -969,7 +975,7 @@ test('replaces the previous capture listener on every evaluation', async () => {
     assert.deepEqual(prompt.map(entry => [entry.type, entry.capture]), [['keydown', true]]);
     assert.deepEqual(env.removed, []);
     vm.runInContext(source, vm.createContext(Object.assign(Object.create(null), {
-        window: env.window, document: env.document, localStorage: {length: 0}, Date, MutationObserver: FakeMutationObserver,
+        window: env.window, document: env.document, localStorage: {length: 0, getItem: () => null}, Date, MutationObserver: FakeMutationObserver,
     })));
     assert.equal(env.removed.filter(entry => entry.listener === prompt[0].listener).length, 1);
     assert.deepEqual(env.listeners.filter(entry => entry.listener === env.window.__teamsAssistantPromptHandler).map(entry => entry.type), ['keydown']);
@@ -1158,7 +1164,7 @@ test('replaces the previous message link observer and equips open menus on every
     linkItems(menu)[0].remove();
     const observers = [];
     vm.runInContext(source, vm.createContext(Object.assign(Object.create(null), {
-        window: env.window, document: env.document, localStorage: {length: 0}, Date, Node: {ELEMENT_NODE},
+        window: env.window, document: env.document, localStorage: {length: 0, getItem: () => null}, Date, Node: {ELEMENT_NODE},
         MutationObserver: class extends FakeMutationObserver {
             constructor(callback) {
                 super(callback);
@@ -1519,7 +1525,7 @@ test('replaces the tooltip listeners on every evaluation and keeps the tooltip s
     assert.deepEqual(previous.map(handler => env.listeners.find(entry => entry.listener === handler).capture), [true, true, true, true, true]);
     const timers = [];
     vm.runInContext(source, vm.createContext(Object.assign(Object.create(null), {
-        window: env.window, document: env.document, localStorage: {length: 0}, Date, Node: {ELEMENT_NODE}, MutationObserver: FakeMutationObserver,
+        window: env.window, document: env.document, localStorage: {length: 0, getItem: () => null}, Date, Node: {ELEMENT_NODE}, MutationObserver: FakeMutationObserver,
         setTimeout: (callback, delay) => timers.push(delay), clearTimeout: () => {},
     })));
     assert.deepEqual(previous.map(handler => env.removed.filter(entry => entry.listener === handler).length), [1, 1, 1, 1, 1]);
@@ -2750,7 +2756,7 @@ test('offers under an edited message of the conversation its previous versions, 
     const [button, list] = history.children[0].children;
     assert.deepEqual([button.tagName, button.type, button.className, button.textContent, button.getAttribute('aria-expanded'), list.hidden],
         ['BUTTON', 'button', 'teams-assistant-history-toggle', 'Versions précédentes (2)', 'false', true]);
-    const styles = env.document.getElementById('teams-assistant-history-styles');
+    const styles = env.document.getElementById('teams-assistant-thread-styles');
     assert.match(styles.textContent, /:hover\{.*\}.*:focus-visible\{outline:2px solid .*:disabled\{/);
     assert.equal(env.blobs.length, 1);
     button.dispatch('click');
@@ -2811,3 +2817,86 @@ test('keeps a deleted message before the day separator of a later day', async ()
     await refreshPane(env);
     assert.deepEqual(paneLayout(runway), ['1796000000200', '1796000000250', 'separator', String(1796000000200 + 2 * DAY_MS)]);
 });
+
+function headerToolbar(env) {
+    const toolbar = fakeElement(env, 'div', {'data-tid': 'entity-header-toolbar'});
+    toolbar.append(fakeElement(env, 'button', {'data-tid': 'chat-header-find-in-chat-search'}));
+    env.document.body.append(toolbar);
+    return toolbar;
+}
+
+const DELETED_TOGGLE = 'teams-assistant-deleted-toggle';
+
+function toggleState(button) {
+    return [button.getAttribute('aria-label'), button.getAttribute('aria-pressed'), button.title, button.textContent];
+}
+
+test('a button of the conversation header hides or shows the deleted messages, and remembers the choice', async () => {
+    const deleted = {deletetime: String(NOW_MS)};
+    const env = environment({routes: Object.fromEntries([messageRoute('1796000000250', deleted), messageRoute('1796000000350', deleted)])});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250'), keptMessage(CHAT_ID, '1796000000350')]);
+    const toolbar = headerToolbar(env);
+    const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
+    await refreshPane(env);
+    const button = toolbar.children[0];
+    assert.equal(button.id, DELETED_TOGGLE);
+    assert.deepEqual([button.tagName, button.type], ['BUTTON', 'button']);
+    assert.deepEqual(toggleState(button), ['Messages supprimés (2)', 'true', 'Masquer les messages supprimés', '2']);
+    const [icon] = button.children;
+    assert.deepEqual([icon.tagName, icon.getAttribute('aria-hidden'), icon.children[1].getAttribute('class')], ['SVG', 'true', 'teams-assistant-deleted-toggle-slash']);
+    const styles = env.document.getElementById('teams-assistant-thread-styles').textContent;
+    assert.match(styles, /#teams-assistant-deleted-toggle\[aria-pressed="true"\] \.teams-assistant-deleted-toggle-slash\{display:none\}/);
+    assert.match(styles, /#teams-assistant-deleted-toggle:hover\{.*#teams-assistant-deleted-toggle:focus-visible\{outline:2px solid .*#teams-assistant-deleted-toggle:disabled\{/);
+    const blocks = () => runway.children.filter(child => child.hasAttribute(DELETED_ATTRIBUTE));
+    assert.deepEqual(blocks().map(block => !!block.hidden), [false, false]);
+    button.dispatch('click');
+    assert.deepEqual(blocks().map(block => block.hidden), [true, true]);
+    assert.deepEqual(toggleState(button), ['Messages supprimés (2)', 'false', 'Afficher les messages supprimés', '2']);
+    assert.deepEqual(env.writes, [['teams-assistant-deleted-messages-hidden', '1']]);
+    await refreshPane(env);
+    assert.equal(toolbar.children[0], button);
+    assert.deepEqual(blocks().map(block => block.hidden), [true, true]);
+    button.dispatch('click');
+    assert.deepEqual(blocks().map(block => block.hidden), [false, false]);
+    assert.deepEqual(toggleState(button), ['Messages supprimés (2)', 'true', 'Masquer les messages supprimés', '2']);
+    assert.deepEqual(env.writes.slice(1), [['teams-assistant-deleted-messages-hidden', null]]);
+});
+
+test('the deleted messages stay hidden after a reload when they were hidden, and the button follows the header Teams redraws', async () => {
+    const deleted = {deletetime: String(NOW_MS)};
+    const env = environment({storage: [['teams-assistant-deleted-messages-hidden', '1']], routes: Object.fromEntries([messageRoute('1796000000250', deleted)])});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250')]);
+    const first = headerToolbar(env);
+    const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
+    await refreshPane(env);
+    const block = runway.children.find(child => child.hasAttribute(DELETED_ATTRIBUTE));
+    assert.equal(block.hidden, true);
+    assert.deepEqual(toggleState(first.children[0]), ['Messages supprimés (1)', 'false', 'Afficher les messages supprimés', '1']);
+    first.remove();
+    const second = headerToolbar(env);
+    await refreshPane(env);
+    assert.deepEqual([second.children.length, second.children[0].id, first.children.length], [2, DELETED_TOGGLE, 1]);
+    assert.equal(env.document.getElementById(DELETED_TOGGLE), second.children[0]);
+    await settle();
+    env.reinstall();
+    await settle();
+    assert.deepEqual([second.children.length, second.children[0].id], [2, DELETED_TOGGLE]);
+    assert.equal(runway.children.find(child => child.hasAttribute(DELETED_ATTRIBUTE)).hidden, true);
+});
+
+test('the header has no deleted messages button in a conversation without deleted message or outside a chat', async () => {
+    const env = environment({routes: Object.fromEntries([messageRoute('1796000000250', {deletetime: String(NOW_MS)})])});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250')]);
+    const toolbar = headerToolbar(env);
+    const {runway} = messagePane(env, ['1796000000200', '1796000000300']);
+    await refreshPane(env);
+    assert.equal(toolbar.children[0].id, DELETED_TOGGLE);
+    runway.parent.remove();
+    messagePane(env, ['1796000000400', '1796000000500'], '19:other@unq.gbl.spaces');
+    await refreshPane(env);
+    assert.deepEqual(toolbar.children.map(child => child.id ?? null), [null]);
+    env.document.body.children.filter(child => child !== toolbar).forEach(child => child.remove());
+    await refreshPane(env);
+    assert.equal(env.document.getElementById(DELETED_TOGGLE), null);
+});
+
