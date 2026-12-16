@@ -91,6 +91,8 @@
     var DELETED_MESSAGES_DELAY_MS = 500;
     var DELETED_MESSAGES_FAILED = 'Deleted messages unavailable: ';
     var DELETED_MESSAGE_INDENT_PX = 60;
+    var DELETED_MESSAGE_STYLES = 'img{opacity:.6}';
+    var ATTACHED_FILE_PREFIX = '\uD83D\uDCCE ';
     var TRANSPARENT_COLOR = /^(transparent|rgba\(0, 0, 0, 0\))$/;
     var MESSAGE_TOOLTIP_SHOW_DELAY_MS = 400;
     var MESSAGE_TOOLTIP_HIDE_DELAY_MS = 200;
@@ -101,7 +103,7 @@
     var MESSAGE_TOOLTIP_CLOSE_KEY = 'Escape';
     var MESSAGE_TOOLTIP_TIME_FORMAT = {dateStyle: 'short', timeStyle: 'short'};
     var MESSAGE_TOOLTIP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; " +
-        'img-src https://statics.teams.cdn.office.net https://teams.public.onecdn.static.microsoft';
+        'img-src data: https://statics.teams.cdn.office.net https://teams.public.onecdn.static.microsoft';
     var MESSAGE_TOOLTIP_IMAGE = 'image';
     var EMOJI_ITEM_TYPE = /\/Emoji$/;
     var MENTION_SELECTOR = 'span[itemtype$="/Mention"]';
@@ -549,8 +551,12 @@
         return match ? match[1].toLowerCase() : null;
     }
 
+    function attachedFileName(file) {
+        return file && cleanName(file.fileName || file.title);
+    }
+
     function attachedFile(file, author) {
-        var name = file && cleanName(file.fileName || file.title);
+        var name = attachedFileName(file);
         if (!name) return null;
         var driveId = file.sharepointIds && file.sharepointIds.driveId;
         var itemId = file.fileInfo && file.fileInfo.itemId;
@@ -599,6 +605,8 @@
         KEPT_FIELDS.forEach(function(field) {
             if (message[field]) record[field] = message[field];
         });
+        var files = attachedFiles(properties.files).map(attachedFileName).filter(Boolean);
+        if (files.length) record.files = files;
         return record;
     }
 
@@ -649,7 +657,9 @@
         if (cleanName(properties.subject)) summary.subject = cleanName(properties.subject);
         if (properties.deletetime) {
             summary.deleted = true;
-            if (kept.has(String(message.id))) addContent(summary, kept.get(String(message.id)));
+            var record = kept.get(String(message.id));
+            if (record) addContent(summary, record);
+            if (record && record.files) summary.files = record.files.map(function(name) { return {name: name}; });
             return summary;
         }
         if (properties.edittime) summary.edited = true;
@@ -1430,27 +1440,61 @@
         return [message.deleted ? MESSAGE_TOOLTIP_DELETED : null, message.author, time].filter(Boolean).join(MESSAGE_TOOLTIP_SEPARATOR);
     }
 
+    function hostedImage(image) {
+        return IMAGE_URL_PATTERN.test(image.getAttribute('src') || '');
+    }
+
+    function replaceImage(content, image) {
+        var alt = image.getAttribute('alt') || MESSAGE_TOOLTIP_IMAGE;
+        image.replaceWith(content.createTextNode(EMOJI_ITEM_TYPE.test(image.getAttribute('itemtype') || '') ? alt : '[' + alt + ']'));
+    }
+
     function replaceMissingImages(content) {
         Array.from(content.images).forEach(function(image) {
-            if (image.naturalWidth) return;
-            var alt = image.getAttribute('alt') || MESSAGE_TOOLTIP_IMAGE;
-            image.replaceWith(content.createTextNode(EMOJI_ITEM_TYPE.test(image.getAttribute('itemtype') || '') ? alt : '[' + alt + ']'));
+            if (!image.naturalWidth && !hostedImage(image)) replaceImage(content, image);
         });
     }
 
-    function messageFrame(html, theme, title, loaded) {
+    async function showHostedImages(content, images, resized) {
+        var token = null;
+        try {
+            token = await accessToken(CHAT_SERVICE_RESOURCE);
+        } catch (ex) {
+            images.forEach(function(image) { replaceImage(content, image); });
+            resized();
+            return;
+        }
+        images.forEach(async function(image) {
+            var download = await downloadImage(token, image.getAttribute('src'));
+            if (download.error) {
+                replaceImage(content, image);
+                resized();
+                return;
+            }
+            image.addEventListener('load', resized);
+            image.addEventListener('error', function() {
+                replaceImage(content, image);
+                resized();
+            });
+            image.src = 'data:' + download.contentType + ';base64,' + download.data;
+        });
+    }
+
+    function messageFrame(html, theme, styles, title, loaded) {
         var frame = pageElement('iframe', 'display:block;width:100%;height:0;border:0;background:' + theme.background + ';');
         frame.setAttribute('sandbox', 'allow-same-origin');
         frame.setAttribute('tabindex', '-1');
         frame.title = title;
         var url = URL.createObjectURL(new Blob([
-            previewDocument(html, MESSAGE_TOOLTIP_POLICY, tooltipFrameStyles(theme), ''),
+            previewDocument(html, MESSAGE_TOOLTIP_POLICY, tooltipFrameStyles(theme) + styles, ''),
         ], {type: 'text/html'}));
         frame.addEventListener('load', function() {
             var content = frameDocument(frame, url);
             if (!content) return;
             replaceMissingImages(content);
             loaded(frame, content);
+            var hosted = Array.from(content.images).filter(hostedImage);
+            if (hosted.length) showHostedImages(content, hosted, function() { loaded(frame, content); });
         });
         frame.src = url;
         return {frame: frame, url: url};
@@ -1479,7 +1523,7 @@
         }
         var header = tooltipHeader(message);
         if (header) tooltip.append(pageElement('p', 'margin:0 0 6px;color:' + theme.secondary + ';', header));
-        var shown = messageFrame(message.html, theme, MESSAGE_TOOLTIP_TITLE, function(frame, content) {
+        var shown = messageFrame(message.html, theme, '', MESSAGE_TOOLTIP_TITLE, function(frame, content) {
             if (state.tooltip !== tooltip) return;
             frame.style.height = Math.min(content.documentElement.scrollHeight, Math.floor(window.innerHeight * MESSAGE_TOOLTIP_HEIGHT_SHARE)) + 'px';
             revealMessageTooltip(tooltip, entry.row);
@@ -1680,10 +1724,13 @@
         var block = pageElement('div', 'padding:2px 24px 6px ' + look.indent + 'px;');
         block.setAttribute(DELETED_MESSAGE_ATTRIBUTE, record.id);
         block.append(pageElement('p', 'margin:0 0 2px;font-size:12px;font-style:italic;color:' + look.theme.secondary + ';', tooltipHeader(preview)));
-        var shown = messageFrame(preview.html, look.theme, MESSAGE_TOOLTIP_DELETED, function(frame, content) {
+        var shown = messageFrame(preview.html, look.theme, DELETED_MESSAGE_STYLES, MESSAGE_TOOLTIP_DELETED, function(frame, content) {
             frame.style.height = content.documentElement.scrollHeight + 'px';
         });
         block.append(shown.frame);
+        (record.files || []).forEach(function(name) {
+            block.append(pageElement('p', 'margin:2px 0 0;font-size:12px;color:' + look.theme.secondary + ';', ATTACHED_FILE_PREFIX + name));
+        });
         return {block: block, url: shown.url};
     }
 

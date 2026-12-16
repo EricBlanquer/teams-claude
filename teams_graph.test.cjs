@@ -1251,7 +1251,7 @@ test('shows the full last message of a chat list conversation beside its row, in
     assert.equal(frame.title, 'Message complet');
     assert.equal(frame.src, `blob:preview-${env.blobs.length}`);
     const page = env.blobs.at(-1).content;
-    assert.match(page, /content="default-src 'none'; style-src 'unsafe-inline'; img-src https:\/\/statics\.teams\.cdn\.office\.net https:\/\/teams\.public\.onecdn\.static\.microsoft">/);
+    assert.match(page, /content="default-src 'none'; style-src 'unsafe-inline'; img-src data: https:\/\/statics\.teams\.cdn\.office\.net https:\/\/teams\.public\.onecdn\.static\.microsoft">/);
     assert.match(page, /body\{min-height:0;padding:0;background:#292929;color:#ffffff;font-family:"Segoe UI", sans-serif\}/);
     assert.match(page, /pre,codeblock\{background:#1f1f1f\}.*a,span\[itemtype\$="\/Mention"\]\{color:#7f85f5\}a\{pointer-events:none\}/);
     assert.ok(page.endsWith(`<body>${FULL_HTML}</body></html>`));
@@ -1290,6 +1290,33 @@ test('writes the images that did not load as their text: emojis as they are, oth
     paragraph.append(new FakeText('Vu '), ...images);
     loadFrame(env, shown, 40, images.slice());
     assert.equal(paragraph.innerHTML, 'Vu \u{1F602}<img alt="\u{1F609}" itemtype="http://schema.skype.com/Emoji"></img>[image][image]');
+});
+
+test('shows the images Teams hosts, fetched with the chat service token, and their text when they cannot be shown', async () => {
+    const hosted = id => `https://eu-api.asm.skype.com/v1/objects/0-weu-d13-${id}/views/imgo`;
+    const env = tooltipEnvironment({routes: {
+        [`GET ${hosted('a')}`]: imageResponse(200, 'image/png', [1, 2, 3]),
+        [`GET ${hosted('b')}`]: imageResponse(404, 'application/json'),
+        [`GET ${hosted('c')}`]: imageResponse(200, 'image/png', [4]),
+    }});
+    const shown = await hover(env, chatRow(env).preview);
+    const paragraph = fakeElement(env, 'p');
+    const image = id => Object.assign(fakeElement(env, 'img', {src: hosted(id), alt: 'image', itemtype: 'http://schema.skype.com/AMSImage'}), {naturalWidth: 0});
+    const images = ['a', 'b', 'c'].map(image);
+    paragraph.append(...images);
+    const frame = loadFrame(env, shown, 40, images.slice());
+    assert.equal(frame.style.height, '40px');
+    await settle();
+    assert.deepEqual(env.requests.filter(request => request.url.includes('.asm.skype.com')).map(request => [request.url, request.headers.Authorization]), [
+        [hosted('a'), 'Bearer chat-token'], [hosted('b'), 'Bearer chat-token'], [hosted('c'), 'Bearer chat-token'],
+    ]);
+    assert.deepEqual([images[0].src, images[2].src], ['data:image/png;base64,AQID', 'data:image/png;base64,BA==']);
+    assert.equal(paragraph.children[1].textContent, '[image]');
+    frame.contentDocument.documentElement.scrollHeight = 120;
+    images[0].dispatch('load');
+    assert.equal(frame.style.height, '120px');
+    images[2].dispatch('error');
+    assert.equal(paragraph.innerHTML, `<img src="${hosted('a')}" alt="image" itemtype="http://schema.skype.com/AMSImage"></img>[image][image]`);
 });
 
 test('shows a complete preview too, and nothing for a last message that is not a user text', async () => {
@@ -2433,7 +2460,7 @@ test('keeps the user messages Teams receives, without their deletions, and forge
         keptMessage(CHAT_ID, '7', {content: '<p>original</p>'}),
     ]);
     const outcome = await env.teamsGraph({action: 'keep', messages: [
-        {conversationId: CHAT_ID, message: message('7', {content: '<p>edited</p>', from: 'contact', properties: {edittime: 1}})},
+        {conversationId: CHAT_ID, message: message('7', {content: '<p>edited</p>', from: 'contact', properties: {edittime: 1, files: JSON.stringify([{fileName: 'rapport.pdf'}, {title: 'notes.docx'}, {}])}})},
         {conversationId: `${CHANNEL_ID};messageid=100`, message: message('8', {messagetype: 'Text', content: 'reply', imdisplayname: '', fromDisplayNameInToken: 'Bob'})},
         {conversationId: CHAT_ID, message: message('7', {content: '', properties: {deletetime: 2}})},
         {conversationId: CHAT_ID, message: message('9', {content: '', properties: {deletetime: 1}})},
@@ -2443,7 +2470,7 @@ test('keeps the user messages Teams receives, without their deletions, and forge
     ]});
     assert.deepEqual(plain(outcome), {ok: true, result: {kept: 2}});
     assert.deepEqual(env.indexedDB.records(), [
-        {conversationId: CHAT_ID, id: '7', keptAt: NOW_MS, messagetype: 'RichText/Html', content: '<p>edited</p>', imdisplayname: 'Alice', composetime: '2026-10-21T07:12:44.0960000Z'},
+        {conversationId: CHAT_ID, id: '7', keptAt: NOW_MS, messagetype: 'RichText/Html', content: '<p>edited</p>', imdisplayname: 'Alice', composetime: '2026-10-21T07:12:44.0960000Z', files: ['rapport.pdf', 'notes.docx']},
         keptMessage(CHAT_ID, 'month', {keptAt: NOW_MS - 30 * DAY_MS}),
         {conversationId: CHANNEL_ID, id: '8', keptAt: NOW_MS, messagetype: 'Text', content: 'reply', fromDisplayNameInToken: 'Bob', composetime: '2026-10-21T07:12:44.0960000Z'},
     ]);
@@ -2460,13 +2487,13 @@ test('reads the text kept before a message was deleted and keeps the messages it
             message('1', {messagetype: 'Text', content: 'a < b'}),
         ]}),
     }});
-    env.indexedDB.seed([keptMessage(CHAT_ID, '3', {content: '<p>Oups, mauvais fil</p>'}), keptMessage(CHAT_ID, '4', {messagetype: 'Text', content: 'autre'})]);
+    env.indexedDB.seed([keptMessage(CHAT_ID, '3', {content: '<p>Oups, mauvais fil</p>', files: ['rapport.pdf']}), keptMessage(CHAT_ID, '4', {messagetype: 'Text', content: 'autre'})]);
     const outcome = await env.teamsGraph({action: 'read', conversationId: CHAT_ID});
     assert.equal(outcome.ok, true, outcome.error);
     assert.deepEqual(plain(outcome.result.messages), [
         {id: '1', time: '2026-10-21T07:12:44.096Z', author: 'Alice', text: 'a < b'},
         {id: '2', time: '2026-10-21T07:12:44.096Z', author: 'Alice', deleted: true},
-        {id: '3', time: '2026-10-21T07:12:44.096Z', author: 'Alice', deleted: true, html: '<p>Oups, mauvais fil</p>'},
+        {id: '3', time: '2026-10-21T07:12:44.096Z', author: 'Alice', deleted: true, html: '<p>Oups, mauvais fil</p>', files: [{name: 'rapport.pdf'}]},
     ]);
     assert.deepEqual(env.indexedDB.records().map(record => [record.id, record.content, record.keptAt]), [
         ['1', 'a < b', NOW_MS],
@@ -2533,7 +2560,7 @@ test('shows greyed in the conversation, at their place, the messages deleted aft
         keptMessage(CHAT_ID, '1796000000250', {content: '<p>Premier message supprim\u00E9</p>', composetime: COMPOSE_TIME}),
         keptMessage(CHAT_ID, '1796000000300'),
         keptMessage(CHAT_ID, '1796000000350'),
-        keptMessage(CHAT_ID, '1796000000400', {messagetype: 'Text', content: 'a < b'}),
+        keptMessage(CHAT_ID, '1796000000400', {messagetype: 'Text', content: 'a < b', files: ['rapport.pdf']}),
         keptMessage(CHAT_ID, '1796000000450'),
         keptMessage(CHANNEL_ID, '1796000000260'),
     ]);
@@ -2554,6 +2581,10 @@ test('shows greyed in the conversation, at their place, the messages deleted aft
     assert.match(page, /body\{min-height:0;padding:0;background:rgb\(31, 31, 31\);color:#adadad;/);
     assert.ok(page.endsWith('<body><p>Premier message supprim\u00E9</p></body></html>'));
     assert.ok(env.blobs[1].content.endsWith('<body>a &lt; b</body></html>'));
+    assert.match(page, /img\{opacity:\.6\}<\/style>/);
+    const withFile = runway.children[4];
+    assert.deepEqual(withFile.children.slice(2).map(node => [node.textContent, node.style.cssText]), [['\u{1F4CE} rapport.pdf', 'margin:2px 0 0;font-size:12px;color:#adadad;']]);
+    assert.equal(block.children.length, 2);
     loadFrame(env, block, 48);
     assert.equal(frame.style.height, '48px');
     await refreshPane(env);
