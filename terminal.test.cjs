@@ -724,6 +724,51 @@ test('one indicator per conversation shows work by either assistant, and a repla
     assert.deepEqual(env.indicators(), {});
 });
 
+test('the switch button marks the session the other assistant keeps for the displayed thread', () => {
+    const env = environment('claude', false, {threadSessions: true, displayed: CHAT_A});
+    const switchTo = target => env.elements.find(node => node.dataset.assistantSwitch === target && node.isConnected);
+    const mark = target => {
+        const style = switchTo(target).children[0].style;
+        if (style.display === 'none') return null;
+        return style.background === '#d97706' ? 'working' : style.border === '2px solid #7c6cf0' ? 'live' : 'unknown';
+    };
+    assert.equal(switchTo('codex').textContent, '⇄ Codex');
+    assert.equal(mark('codex'), null);
+    assert.equal(switchTo('codex').title, 'Switch to Codex');
+    env.button('Start').click();
+    env.sockets[0].open();
+    env.context.__teamsAssistantTerminals.activate('codex', false);
+    assert.equal(mark('claude'), 'live');
+    assert.equal(switchTo('claude').title, 'Switch to Claude: its session of this thread is running');
+    assert.equal(switchTo('claude')['aria-label'], switchTo('claude').title);
+    env.button('Start').click();
+    env.sockets[1].open();
+    env.context.__teamsAssistantTerminals.activate('claude', false);
+    env.terminals[1].oscHandlers[7501]('state=working:app=codex');
+    env.flush();
+    assert.equal(mark('codex'), 'working');
+    assert.equal(switchTo('codex').title, 'Switch to Codex: its session of this thread is working');
+    env.page.displayed = CHAT_B;
+    env.tick();
+    assert.equal(mark('codex'), null);
+    assert.equal(switchTo('codex').title, 'Switch to Codex');
+    env.page.displayed = CHAT_A;
+    env.tick();
+    assert.equal(mark('codex'), 'working');
+    env.terminals[0].titleHandler('eric@eric: ~');
+    const close = env.elements.find(node => node.title === 'Close');
+    close.click();
+    close.click();
+    assert.equal(env.placeholder(), 'The Claude session of this thread is not running');
+    env.flush();
+    assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'working'});
+    assert.equal(mark('codex'), 'working');
+    env.terminals[1].oscHandlers[7501]('state=clear');
+    env.flush();
+    assert.deepEqual(env.indicators(), {});
+    assert.equal(mark('codex'), null);
+});
+
 test('a session bound to no conversation, or a single session per assistant, marks no conversation', () => {
     const unbound = environment('claude', false, {threadSessions: true});
     unbound.button('Start').click();

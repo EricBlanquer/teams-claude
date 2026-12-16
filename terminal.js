@@ -24,8 +24,11 @@
     var SESSION_INDICATOR_STYLE_ID = 'teams-assistant-session-indicators';
     var SESSION_INDICATOR_DELAY_MS = 300;
     var CHAT_LIST_TIME_PREFIX = 'time-chat-list-item_';
-    var SESSION_INDICATOR_BASE = 'content:"";display:inline-block;box-sizing:border-box;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;';
+    var SESSION_MARK_SHAPE = 'display:inline-block;box-sizing:border-box;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;';
+    var SESSION_INDICATOR_BASE = 'content:"";' + SESSION_MARK_SHAPE;
     var SESSION_INDICATOR_STYLES = {live: 'border:2px solid #7c6cf0;', working: 'background:#d97706;'};
+    var SESSION_STATE_WORDS = {live: 'running', working: 'working'};
+    var HIDDEN_MARK = 'display:none;';
     var CLAUDE_WORKING_TITLE = /^[\u25A0-\u25FF]\uFE0F?\s/;
     var CLAUDE_IDLE_TITLE = /^\u2733\uFE0F?\s/;
     var CODEX_STATE_OSC = 7501;
@@ -111,6 +114,20 @@
         }
         var rules = sessionIndicatorRules();
         if (style.textContent !== rules) style.textContent = rules;
+        refreshSwitchButtons();
+    }
+
+    function refreshSwitchButtons() {
+        PROVIDERS.forEach(function(provider) {
+            var entry = panels[provider];
+            if (!entry) return;
+            var conversationId = entry.conversation ? entry.conversation() : null;
+            var states = sessionStates[entry.target];
+            var state = conversationId && Object.prototype.hasOwnProperty.call(states, conversationId) ? states[conversationId] : null;
+            entry.switchMark.style.cssText = state ? SESSION_MARK_SHAPE + SESSION_INDICATOR_STYLES[state] : HIDDEN_MARK;
+            entry.switchButton.title = 'Switch to ' + entry.targetLabel + (state ? ': its session of this thread is ' + SESSION_STATE_WORDS[state] : '');
+            entry.switchButton.setAttribute('aria-label', entry.switchButton.title);
+        });
     }
 
     function setSessionState(provider, conversationId, state) {
@@ -142,7 +159,7 @@
         }
     }
 
-    function registerPanel(provider, panel, toggle, focus, follow) {
+    function registerPanel(provider, panel, toggle, focus, follow, conversation) {
         var header = panel.children[1];
         var buttons = header.lastElementChild;
         var target = provider === 'codex' ? 'claude' : 'codex';
@@ -150,8 +167,9 @@
         button.type = 'button';
         var targetLabel = target === 'claude' ? 'Claude' : 'Codex';
         button.textContent = '⇄ ' + targetLabel;
-        button.title = 'Switch to ' + targetLabel;
-        button.setAttribute('aria-label', button.title);
+        var mark = document.createElement('span');
+        mark.style.cssText = HIDDEN_MARK;
+        button.prepend(mark);
         button.dataset.assistantSwitch = target;
         button.style.cssText = 'background:none;border:1px solid #888;color:inherit;cursor:pointer;border-radius:3px;padding:1px 8px;font:inherit;';
         button.onclick = function(event) {
@@ -160,7 +178,11 @@
         };
         button.ondblclick = function(event) { event.stopPropagation(); };
         buttons.prepend(button);
-        panels[provider] = {panel: panel, toggle: toggle, focus: focus, follow: follow};
+        panels[provider] = {
+            panel: panel, toggle: toggle, focus: focus, follow: follow, conversation: conversation || null,
+            target: target, targetLabel: targetLabel, switchButton: button, switchMark: mark,
+        };
+        refreshSwitchButtons();
         var close = Array.from(buttons.children).find(function(child) { return child.title === 'Close'; });
         if (close && close.onclick) {
             var originalClose = close.onclick;
@@ -184,6 +206,7 @@
             entry.toggle.style.display = selected && parseInt(entry.panel.style.height) === 0 ? 'flex' : 'none';
         });
         if (panels[provider].follow) panels[provider].follow();
+        refreshSwitchButtons();
         localStorage.setItem(STORAGE_KEY, provider);
         if (focus) panels[provider].focus();
     }
@@ -381,6 +404,7 @@ function createTerminal(provider) {
             fitTerminal();
             refreshCloseButton();
             refreshDetachButton();
+            refreshSwitchButtons();
         }
         slot.shownAt = Date.now();
         return slot;
@@ -913,7 +937,7 @@ function createTerminal(provider) {
     registerPanel(provider, panel, toggleBtn, function() {
         if (!isOpen) togglePanel();
         else { fitTerminal(); focusTerminal(); }
-    }, threaded ? followConversation : null);
+    }, threaded ? followConversation : null, function() { return current ? current.conversationId : null; });
     if (threaded) {
         followConversation();
         setInterval(function() {
