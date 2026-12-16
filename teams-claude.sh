@@ -43,8 +43,9 @@ TERMINAL_HEALTH="ready $(cat "$SCRIPT_DIR/terminal_server.py" "$SCRIPT_DIR/termi
 FLATPAK_APP="com.github.IsmaelMartinez.teams_for_linux"
 
 # Detect Teams for Linux installation (deb or flatpak)
-if [ -x "/opt/teams-for-linux/teams-for-linux" ]; then
-    TEAMS_CMD="/opt/teams-for-linux/teams-for-linux --ozone-platform=x11 --remote-debugging-port=$DEBUG_PORT"
+TEAMS_DEB_DIR=${TEAMS_DEB_DIR:-/opt/teams-for-linux}
+if [ -x "$TEAMS_DEB_DIR/teams-for-linux" ]; then
+    TEAMS_CMD="$TEAMS_DEB_DIR/teams-for-linux --ozone-platform=x11 --remote-debugging-port=$DEBUG_PORT"
 elif flatpak info "$FLATPAK_APP" &>/dev/null; then
     TEAMS_CMD="flatpak run ${TEAMS_FLATPAK_APP_PATH:+--app-path=$TEAMS_FLATPAK_APP_PATH} $FLATPAK_APP --remote-debugging-port=$DEBUG_PORT"
 else
