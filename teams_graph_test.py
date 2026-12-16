@@ -197,11 +197,15 @@ class ReadableOutputTest(unittest.TestCase):
             {"id": "1", "time": "2026-10-21T07:00:00.000Z", "html": "<p>a<br>b</p>"},
             {"id": "2", "time": "2026-10-21T07:01:00.000Z", "text": "a <b>"},
             {"id": "3", "time": None, "deleted": True},
+            {"id": "4", "time": None, "edited": True, "text": "c", "history": [
+                {"time": "2026-10-21T07:02:00.000Z", "html": "<p>a<br>b</p>"}, {"time": None, "text": "b"},
+            ]},
         ]}
         self.assertEqual(teams_graph.readable_messages(conversation, PARIS_SUMMER), {"notice": teams_graph.UNTRUSTED_NOTICE, "title": "Projet", "messages": [
             {"id": "1", "time": "2026-10-21 09:00", "text": "a\nb"},
             {"id": "2", "time": "2026-10-21 09:01", "text": "a <b>"},
             {"id": "3", "time": None, "deleted": True},
+            {"id": "4", "time": None, "edited": True, "text": "c", "history": [{"time": "2026-10-21 09:02", "text": "a\nb"}, {"time": None, "text": "b"}]},
         ]})
 
     def test_saves_the_images_of_each_message(self):

@@ -358,6 +358,10 @@ def readable_messages(conversation, timezone=None, image_directory=None, file_di
             message["text"] = renderer.text()
             if renderer.images:
                 sources[message["id"]] = renderer.images
+        for version in message.get("history", []):
+            version["time"] = local_time(version.get("time"), timezone)
+            if "html" in version:
+                version["text"] = rendered_html(version.pop("html")).text()
         if message.get("files"):
             attachments[message["id"]] = message["files"]
             message["files"] = [attachment["name"] for attachment in message["files"]]

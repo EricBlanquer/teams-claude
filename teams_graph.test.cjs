@@ -571,11 +571,11 @@ function environment({
             cookie,
             title: documentTitle,
             activeElement: null,
-            querySelectorAll: selector => (selector === '[data-track-thread-id]' ? elements : []),
+            querySelectorAll: selector => (selector === '[data-track-thread-id]' ? elements : context.document.body.querySelectorAll(selector)),
             querySelector: selector => (selector === '[data-tid="chat-title"]' ? title : context.document.body.querySelector(selector)),
             createElement: tag => new FakeElement(context.document, tag),
             createElementNS: (namespace, tag) => new FakeElement(context.document, tag),
-            getElementById: id => context.document.body.descendants().find(node => node.id === id) || null,
+            getElementById: id => [...context.document.head.descendants(), ...context.document.body.descendants()].find(node => node.id === id) || null,
         },
         navigator: {
             clipboard: {
@@ -631,6 +631,7 @@ function environment({
         }
     };
     context.document.body = new FakeElement(context.document, 'body');
+    context.document.head = new FakeElement(context.document, 'head');
     vm.createContext(context);
     const teamsGraph = vm.runInContext(source, context);
     const dialog = () => context.document.getElementById(DIALOG_ID);
@@ -1275,6 +1276,7 @@ test('shows the full last message of a chat list conversation beside its row, in
     assert.deepEqual(env.indexedDB.records(), [{
         conversationId: CHAT_ID, id: '1796832307353', keptAt: NOW_MS, messagetype: 'RichText/Html', content: FULL_HTML,
         imdisplayname: 'Maxime Milland', composetime: COMPOSE_TIME,
+        versions: [{version: '1796832307353', time: COMPOSE_TIME, messagetype: 'RichText/Html', content: FULL_HTML}],
     }]);
     loadFrame(env, shown);
     assert.equal(frame.style.height, `${Math.floor(VIEWPORT_HEIGHT * 0.6)}px`);
@@ -2477,7 +2479,7 @@ test('keeps the user messages Teams receives, without their deletions, and forge
         keptMessage(CHAT_ID, '7', {content: '<p>original</p>'}),
     ]);
     const outcome = await env.teamsGraph({action: 'keep', messages: [
-        {conversationId: CHAT_ID, message: message('7', {content: '<p>edited</p>', from: 'contact', properties: {edittime: 1, files: JSON.stringify([{fileName: 'rapport.pdf'}, {title: 'notes.docx'}, {}])}})},
+        {conversationId: CHAT_ID, message: message('7', {content: '<p>edited</p>', from: 'contact', version: String(NOW_MS), properties: {edittime: String(NOW_MS), files: JSON.stringify([{fileName: 'rapport.pdf'}, {title: 'notes.docx'}, {}])}})},
         {conversationId: `${CHANNEL_ID};messageid=100`, message: message('8', {messagetype: 'Text', content: 'reply', imdisplayname: '', fromDisplayNameInToken: 'Bob'})},
         {conversationId: CHAT_ID, message: message('7', {content: '', properties: {deletetime: 2}})},
         {conversationId: CHAT_ID, message: message('9', {content: '', properties: {deletetime: 1}})},
@@ -2488,9 +2490,14 @@ test('keeps the user messages Teams receives, without their deletions, and forge
     assert.deepEqual(plain(outcome), {ok: true, result: {kept: 2}});
     await settle();
     assert.deepEqual(env.indexedDB.records(), [
-        {conversationId: CHAT_ID, id: '7', keptAt: NOW_MS, messagetype: 'RichText/Html', content: '<p>edited</p>', imdisplayname: 'Alice', composetime: '2026-10-21T07:12:44.0960000Z', files: ['rapport.pdf', 'notes.docx']},
+        {conversationId: CHAT_ID, id: '7', keptAt: NOW_MS, messagetype: 'RichText/Html', content: '<p>edited</p>', imdisplayname: 'Alice', composetime: '2026-10-21T07:12:44.0960000Z', files: ['rapport.pdf', 'notes.docx'], versions: [
+            {version: '0', time: null, messagetype: 'RichText/Html', content: '<p>original</p>'},
+            {version: String(NOW_MS), time: new Date(NOW_MS).toISOString(), messagetype: 'RichText/Html', content: '<p>edited</p>'},
+        ]},
         keptMessage(CHAT_ID, 'month', {keptAt: NOW_MS - 30 * DAY_MS}),
-        {conversationId: CHANNEL_ID, id: '8', keptAt: NOW_MS, messagetype: 'Text', content: 'reply', fromDisplayNameInToken: 'Bob', composetime: '2026-10-21T07:12:44.0960000Z'},
+        {conversationId: CHANNEL_ID, id: '8', keptAt: NOW_MS, messagetype: 'Text', content: 'reply', fromDisplayNameInToken: 'Bob', composetime: '2026-10-21T07:12:44.0960000Z', versions: [
+            {version: String(Date.parse('2026-10-21T07:12:44.096Z')), time: '2026-10-21T07:12:44.096Z', messagetype: 'Text', content: 'reply'},
+        ]},
     ]);
     assert.ok(env.indexedDB.connections.every(connection => connection.closed));
     assert.deepEqual(plain(await env.teamsGraph({action: 'keep'})), {ok: true, result: {kept: 0}});
@@ -2586,14 +2593,14 @@ test('shows greyed in the conversation, at their place, the messages deleted aft
     items.get('1796000000350').remove();
     await refreshPane(env);
     assert.deepEqual(chatReads(env).map(request => request.url.split('/').at(-1)), ['1796000000250', '1796000000350', '1796000000400', '1796000000450']);
-    assert.deepEqual(paneLayout(runway), ['1796000000200', '1796000000250', 'separator', '1796000000300', '1796000000400', '1796000000450']);
-    const block = runway.children[1];
+    assert.deepEqual(paneLayout(runway), ['1796000000200', 'separator', '1796000000250', '1796000000300', '1796000000400', '1796000000450']);
+    const block = runway.children[2];
     assert.equal(block.style.cssText, 'padding:2px 24px 6px 60px;');
     const time = new Date(COMPOSE_TIME).toLocaleString(undefined, {dateStyle: 'short', timeStyle: 'short'});
-    assert.equal(block.children[0].textContent, `Message supprim\u00E9 \u00B7 Alice \u00B7 ${time}`);
-    assert.match(block.children[0].style.cssText, /font-style:italic;color:#adadad;/);
-    const frame = block.children[1];
-    assert.deepEqual([frame.getAttribute('sandbox'), frame.getAttribute('tabindex'), frame.title], ['allow-same-origin', '-1', 'Message supprim\u00E9']);
+    const [header, frame] = block.children[0].children;
+    assert.equal(header.textContent, `Message supprim\u00E9 \u00B7 Alice \u00B7 ${time}`);
+    assert.match(header.style.cssText, /font-style:italic;color:#adadad;/);
+    assert.deepEqual([frame.getAttribute('sandbox'), frame.getAttribute('tabindex'), frame.title], ['allow-same-origin', '-1', `Message supprim\u00E9 \u00B7 Alice \u00B7 ${time}`]);
     assert.match(frame.style.cssText, /background:rgb\(31, 31, 31\);/);
     const page = env.blobs[0].content;
     assert.match(page, /body\{min-height:0;padding:0;background:rgb\(31, 31, 31\);color:#adadad;/);
@@ -2601,18 +2608,18 @@ test('shows greyed in the conversation, at their place, the messages deleted aft
     assert.ok(env.blobs[1].content.endsWith('<body>a &lt; b</body></html>'));
     assert.match(page, /img\{opacity:\.6\}<\/style>/);
     const withFile = runway.children[4];
-    assert.deepEqual(withFile.children.slice(2).map(node => [node.textContent, node.style.cssText]), [['\u{1F4CE} rapport.pdf', 'margin:2px 0 0;font-size:12px;color:#adadad;']]);
-    assert.equal(block.children.length, 2);
+    assert.deepEqual(withFile.children.slice(1).map(node => [node.textContent, node.style.cssText]), [['\u{1F4CE} rapport.pdf', 'margin:2px 0 0;font-size:12px;color:#adadad;']]);
+    assert.equal(block.children.length, 1);
     loadFrame(env, block, 48);
     assert.equal(frame.style.height, '48px');
     await refreshPane(env);
     assert.equal(chatReads(env).length, 4);
-    assert.equal(runway.children[1], block);
+    assert.equal(runway.children[2], block);
     items.get('1796000000300').remove();
     await refreshPane(env);
     assert.deepEqual(chatReads(env).map(request => request.url.split('/').at(-1)).slice(4), ['1796000000300', '1796000000350']);
-    assert.deepEqual(paneLayout(runway), ['1796000000200', '1796000000250', '1796000000300', 'separator', '1796000000400', '1796000000450']);
-    assert.equal(runway.children[1], block);
+    assert.deepEqual(paneLayout(runway), ['1796000000200', 'separator', '1796000000250', '1796000000300', '1796000000400', '1796000000450']);
+    assert.equal(runway.children[2], block);
     assert.deepEqual(env.revoked, []);
     assert.deepEqual(env.warnings, []);
 });
@@ -2677,4 +2684,130 @@ test('keeps the images Teams hosts in the kept messages, refreshes them without 
     ]});
     assert.equal(env.requests.length, before);
     assert.ok(env.indexedDB.connections.every(connection => connection.closed));
+});
+
+function edit(id, version, content, extra = {}) {
+    return message(id, {content, version: String(version), properties: {edittime: String(version)}, ...extra});
+}
+
+test('keeps each distinct version of a message, in version order, whatever order they arrive in', async () => {
+    const env = environment();
+    await env.teamsGraph({action: 'keep', messages: [
+        {conversationId: CHAT_ID, message: edit('5', NOW_MS + 2000, '<p>v3</p>')},
+        {conversationId: CHAT_ID, message: message('5', {content: '<p>v1</p>', version: String(NOW_MS)})},
+        {conversationId: CHAT_ID, message: edit('5', NOW_MS + 3000, '<p>v3</p>')},
+    ]});
+    await env.teamsGraph({action: 'keep', messages: [{conversationId: CHAT_ID, message: edit('5', NOW_MS + 1000, '<p>v2</p>')}]});
+    await settle();
+    const [record] = env.indexedDB.records();
+    assert.equal(record.content, '<p>v3</p>');
+    assert.deepEqual(record.versions.map(version => [version.version, version.time, version.content]), [
+        [String(NOW_MS), '2026-10-21T07:12:44.096Z', '<p>v1</p>'],
+        [String(NOW_MS + 1000), new Date(NOW_MS + 1000).toISOString(), '<p>v2</p>'],
+        [String(NOW_MS + 2000), new Date(NOW_MS + 2000).toISOString(), '<p>v3</p>'],
+    ]);
+});
+
+test('reads the previous versions of an edited or deleted message', async () => {
+    const env = environment({routes: {
+        [`GET ${messagesUrl(CHAT_ID)}`]: jsonResponse(200, {messages: [
+            message('2', {content: '', properties: {deletetime: 1}}),
+            edit('1', NOW_MS + 1000, 'v2', {messagetype: 'Text'}),
+        ]}),
+    }});
+    env.indexedDB.seed([
+        keptMessage(CHAT_ID, '1', {messagetype: 'Text', content: 'v1', versions: [{version: String(NOW_MS), time: COMPOSE_TIME, messagetype: 'Text', content: 'v1'}]}),
+        keptMessage(CHAT_ID, '2', {content: '<p>b</p>', versions: [
+            {version: '1', time: COMPOSE_TIME, messagetype: 'RichText/Html', content: '<p>a</p>'},
+            {version: '2', time: '2026-12-09T16:06:00.000Z', messagetype: 'RichText/Html', content: '<p>b</p>'},
+        ]}),
+    ]);
+    const outcome = await env.teamsGraph({action: 'read', conversationId: CHAT_ID});
+    assert.equal(outcome.ok, true, outcome.error);
+    assert.deepEqual(plain(outcome.result.messages), [
+        {id: '1', time: '2026-10-21T07:12:44.096Z', author: 'Alice', edited: true, text: 'v2', history: [{time: COMPOSE_TIME, text: 'v1'}]},
+        {id: '2', time: '2026-10-21T07:12:44.096Z', author: 'Alice', deleted: true, html: '<p>b</p>', history: [{time: COMPOSE_TIME, html: '<p>a</p>'}]},
+    ]);
+});
+
+function historyVersions(versions) {
+    return versions.map(([version, content]) => ({version: String(version), time: new Date(version).toISOString(), messagetype: 'RichText/Html', content}));
+}
+
+test('offers under an edited message of the conversation its previous versions, shown greyed on demand', async () => {
+    const env = environment({themeVariables: DARK_THEME, routes: Object.fromEntries([messageRoute('1796000000300', {deletetime: String(NOW_MS)})])});
+    env.indexedDB.seed([
+        keptMessage(CHAT_ID, '1796000000200', {content: '<p>v3</p>', versions: historyVersions([[NOW_MS, '<p>v1</p>'], [NOW_MS + 1000, '<p>v2</p>'], [NOW_MS + 2000, '<p>v3</p>']])}),
+        keptMessage(CHAT_ID, '1796000000250', {versions: historyVersions([[NOW_MS, '<p>1796000000250</p>']])}),
+        keptMessage(CHAT_ID, '1796000000300', {content: '<p>b</p>', versions: historyVersions([[NOW_MS, '<p>a</p>'], [NOW_MS + 1000, '<p>b</p>']])}),
+    ]);
+    const {runway} = messagePane(env, ['1796000000200', '1796000000250']);
+    await refreshPane(env);
+    const layout = () => runway.children.map(child => child.getAttribute('data-teams-assistant-history') ?? child.getAttribute(DELETED_ATTRIBUTE) ?? child.querySelector('[data-mid]').getAttribute('data-mid'));
+    assert.deepEqual(layout(), ['1796000000200', '1796000000200;3', '1796000000250', '1796000000300']);
+    const history = runway.children[1];
+    assert.equal(history.style.cssText, 'padding:0 24px 6px 60px;');
+    const [button, list] = history.children[0].children;
+    assert.deepEqual([button.tagName, button.type, button.className, button.textContent, button.getAttribute('aria-expanded'), list.hidden],
+        ['BUTTON', 'button', 'teams-assistant-history-toggle', 'Versions précédentes (2)', 'false', true]);
+    const styles = env.document.getElementById('teams-assistant-history-styles');
+    assert.match(styles.textContent, /:hover\{.*\}.*:focus-visible\{outline:2px solid .*:disabled\{/);
+    assert.equal(env.blobs.length, 1);
+    button.dispatch('click');
+    assert.deepEqual([button.getAttribute('aria-expanded'), list.hidden], ['true', false]);
+    const time = version => new Date(version).toLocaleString(undefined, {dateStyle: 'short', timeStyle: 'short'});
+    assert.deepEqual(list.children.map(version => version.children[0].textContent), [`Version du ${time(NOW_MS + 1000)}`, `Version du ${time(NOW_MS)}`]);
+    assert.deepEqual(env.blobs.slice(1).map(blob => blob.content.match(/<body>(.*)<\/body>/)[1]), ['<p>v2</p>', '<p>v1</p>']);
+    button.dispatch('click');
+    button.dispatch('click');
+    assert.equal(env.blobs.length, 3);
+    const deleted = runway.children[3];
+    assert.deepEqual(deleted.children[1].children[0].textContent, 'Versions précédentes (1)');
+    await refreshPane(env);
+    assert.equal(runway.children[1], history);
+    await env.teamsGraph({action: 'keep', messages: [{conversationId: CHAT_ID, message: edit('1796000000200', NOW_MS + 3000, '<p>v4</p>')}]});
+    await refreshPane(env);
+    assert.deepEqual(layout(), ['1796000000200', '1796000000200;4', '1796000000250', '1796000000300']);
+    assert.notEqual(runway.children[1], history);
+    assert.deepEqual(env.revoked, ['blob:preview-2', 'blob:preview-3']);
+    assert.equal(env.document.head.children.length, 1);
+});
+
+test('stores the images kept on another machine and names those still missing', async () => {
+    const hosted = id => `https://eu-api.asm.skype.com/v1/objects/0-weu-d13-${id}/views/imgo`;
+    const env = environment();
+    const stored = await env.teamsGraph({action: 'storeImages', images: [
+        {url: hosted('a'), contentType: 'image/png', data: 'AQID'},
+        {url: 'https://example.com/b.png', contentType: 'image/png', data: 'AA=='},
+        {url: hosted('c'), contentType: 'text/html', data: 'AA=='},
+        {url: hosted('d'), contentType: 'image/png'},
+        null,
+    ]});
+    assert.deepEqual(plain(stored), {ok: true, result: {stored: 1}});
+    assert.deepEqual(env.indexedDB.images(), [{url: hosted('a'), contentType: 'image/png', data: 'AQID', keptAt: NOW_MS}]);
+    assert.deepEqual(plain(await env.teamsGraph({action: 'missingImages', urls: [hosted('a'), hosted('b')]})), {ok: true, result: [hosted('b')]});
+    assert.deepEqual(plain(await env.teamsGraph({action: 'missingImages'})), {ok: true, result: []});
+    assert.deepEqual(env.requests, []);
+});
+
+test('replaces the blocks of an older page code when installed', async () => {
+    const env = environment();
+    const old = fakeElement(env, 'div', {[DELETED_ATTRIBUTE]: '1'});
+    env.document.body.append(old);
+    const observer = new FakeMutationObserver(() => {});
+    env.window.__teamsAssistantDeletedMessages = {observer, blocks: new Map([['1', {block: old, url: 'blob:old'}]])};
+    env.reinstall();
+    await settle();
+    assert.equal(observer.disconnected, true);
+    assert.equal(old.parent, null);
+    assert.equal(env.window.__teamsAssistantDeletedMessages.format, 2);
+    assert.equal(env.window.__teamsAssistantDeletedMessages.histories.size, 0);
+});
+
+test('keeps a deleted message before the day separator of a later day', async () => {
+    const env = environment({routes: Object.fromEntries([messageRoute('1796000000250', {deletetime: String(NOW_MS)})])});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250')]);
+    const {runway} = messagePane(env, ['1796000000200', null, String(1796000000200 + 2 * DAY_MS)]);
+    await refreshPane(env);
+    assert.deepEqual(paneLayout(runway), ['1796000000200', '1796000000250', 'separator', String(1796000000200 + 2 * DAY_MS)]);
 });
