@@ -120,8 +120,12 @@
         font: ['--fontFamilyBase', '"Segoe UI",system-ui,sans-serif'],
     };
     var KEPT_DATABASE = 'teams-assistant-kept-messages';
-    var KEPT_DATABASE_VERSION = 1;
+    var KEPT_DATABASE_VERSION = 2;
     var KEPT_STORE = 'messages';
+    var KEPT_IMAGE_STORE = 'images';
+    var KEPT_IMAGE_KEY = 'url';
+    var KEPT_IMAGES_FAILED = 'Kept images unavailable: ';
+    var IMAGE_SOURCE = /<img\b[^>]*?\ssrc="([^"]+)"/gi;
     var KEPT_KEY = ['conversationId', 'id'];
     var KEPT_TIME_INDEX = 'keptAt';
     var KEPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
@@ -580,18 +584,80 @@
         });
     }
 
-    async function keptMessageStore(mode, use) {
+    function createKeptStore(database, name, keyPath) {
+        if (!database.objectStoreNames.contains(name)) database.createObjectStore(name, {keyPath: keyPath}).createIndex(KEPT_TIME_INDEX, KEPT_TIME_INDEX);
+    }
+
+    async function keptMessageStore(mode, use, storeName) {
+        var name = storeName || KEPT_STORE;
         var opening = indexedDB.open(KEPT_DATABASE, KEPT_DATABASE_VERSION);
         opening.onupgradeneeded = function() {
-            opening.result.createObjectStore(KEPT_STORE, {keyPath: KEPT_KEY}).createIndex(KEPT_TIME_INDEX, KEPT_TIME_INDEX);
+            createKeptStore(opening.result, KEPT_STORE, KEPT_KEY);
+            createKeptStore(opening.result, KEPT_IMAGE_STORE, KEPT_IMAGE_KEY);
         };
         var database = await storeResult(opening);
         try {
-            var transaction = database.transaction(KEPT_STORE, mode);
-            return (await Promise.all([use(transaction.objectStore(KEPT_STORE)), transactionEnd(transaction)]))[0];
+            var transaction = database.transaction(name, mode);
+            return (await Promise.all([use(transaction.objectStore(name)), transactionEnd(transaction)]))[0];
         } finally {
             database.close();
         }
+    }
+
+    function forgetExpired(store, keptAt) {
+        var expired = store.index(KEPT_TIME_INDEX).openCursor(IDBKeyRange.upperBound(keptAt - KEPT_RETENTION_MS, true));
+        expired.onsuccess = function() {
+            var cursor = expired.result;
+            if (!cursor) return;
+            cursor.delete();
+            cursor.continue();
+        };
+    }
+
+    function hostedImageUrls(records) {
+        var urls = records.flatMap(function(record) {
+            return Array.from(String(record.content).matchAll(IMAGE_SOURCE), function(match) { return match[1]; });
+        });
+        return Array.from(new Set(urls.filter(function(url) { return IMAGE_URL_PATTERN.test(url); })));
+    }
+
+    async function keepImages(urls, keptAt) {
+        var missing = [];
+        await keptMessageStore('readwrite', function(store) {
+            forgetExpired(store, keptAt);
+            urls.forEach(function(url) {
+                var request = store.get(url);
+                request.onsuccess = function() {
+                    if (request.result) store.put(Object.assign(request.result, {keptAt: keptAt}));
+                    else missing.push(url);
+                };
+            });
+        }, KEPT_IMAGE_STORE);
+        if (!missing.length) return;
+        var token = await accessToken(CHAT_SERVICE_RESOURCE);
+        var downloads = await Promise.all(missing.map(function(url) { return downloadImage(token, url); }));
+        var failed = downloads.filter(function(download) { return download.error; });
+        if (failed.length) console.warn(KEPT_IMAGES_FAILED + failed.map(function(download) { return download.error; }).join(', '));
+        var images = downloads
+            .map(function(download, index) { return download.error ? null : {url: missing[index], contentType: download.contentType, data: download.data, keptAt: keptAt}; })
+            .filter(Boolean);
+        if (images.length) await keptMessageStore('readwrite', function(store) { images.forEach(function(image) { store.put(image); }); }, KEPT_IMAGE_STORE);
+    }
+
+    async function keptImages(urls) {
+        var images = await keptMessageStore('readonly', function(store) {
+            return Promise.all(urls.map(function(url) { return storeResult(store.get(url)); }));
+        }, KEPT_IMAGE_STORE);
+        return new Map(images.filter(Boolean).map(function(image) { return [image.url, image]; }));
+    }
+
+    async function hostedImages(urls) {
+        var kept = await keptImages(urls);
+        var token = urls.every(function(url) { return kept.has(url); }) ? null : await accessToken(CHAT_SERVICE_RESOURCE);
+        return Promise.all(urls.map(function(url) {
+            var image = kept.get(url);
+            return image ? {contentType: image.contentType, data: image.data} : downloadImage(token, url);
+        }));
     }
 
     function conversationKey(conversationId) {
@@ -615,14 +681,9 @@
         var records = entries.map(function(entry) { return keptRecord(entry.conversationId, entry.message || {}, keptAt); }).filter(Boolean);
         await keptMessageStore('readwrite', function(store) {
             records.forEach(function(record) { store.put(record); });
-            var expired = store.index(KEPT_TIME_INDEX).openCursor(IDBKeyRange.upperBound(keptAt - KEPT_RETENTION_MS, true));
-            expired.onsuccess = function() {
-                var cursor = expired.result;
-                if (!cursor) return;
-                cursor.delete();
-                cursor.continue();
-            };
+            forgetExpired(store, keptAt);
         });
+        keepImages(hostedImageUrls(records), keptAt).catch(function(ex) { console.warn(KEPT_IMAGES_FAILED + ex.message); });
         return records.length;
     }
 
@@ -758,9 +819,7 @@
 
     async function downloadImages(request) {
         var urls = (request.urls || []).map(String);
-        if (!urls.length) return [];
-        var token = await accessToken(CHAT_SERVICE_RESOURCE);
-        return Promise.all(urls.map(function(url) { return downloadImage(token, url); }));
+        return urls.length ? hostedImages(urls) : [];
     }
 
     function fileTooLarge() {
@@ -1456,16 +1515,14 @@
     }
 
     async function showHostedImages(content, images, resized) {
-        var token = null;
+        var downloads = null;
         try {
-            token = await accessToken(CHAT_SERVICE_RESOURCE);
+            downloads = await hostedImages(images.map(function(image) { return image.getAttribute('src'); }));
         } catch (ex) {
-            images.forEach(function(image) { replaceImage(content, image); });
-            resized();
-            return;
+            downloads = images.map(function() { return {error: ex.message}; });
         }
-        images.forEach(async function(image) {
-            var download = await downloadImage(token, image.getAttribute('src'));
+        images.forEach(function(image, index) {
+            var download = downloads[index];
             if (download.error) {
                 replaceImage(content, image);
                 resized();

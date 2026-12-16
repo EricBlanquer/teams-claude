@@ -360,6 +360,10 @@ class FakeConnection {
         this.closed = false;
     }
 
+    get objectStoreNames() {
+        return {contains: name => this.database.stores.has(name)};
+    }
+
     createObjectStore(name, {keyPath}) {
         const store = {keyPath, indexes: new Map(), records: new Map()};
         this.database.stores.set(name, store);
@@ -414,7 +418,8 @@ class FakeObjectStore {
     }
 
     key(record) {
-        return JSON.stringify(this.store.keyPath.map(path => record[path]));
+        const {keyPath} = this.store;
+        return JSON.stringify(Array.isArray(keyPath) ? keyPath.map(path => record[path]) : record[keyPath]);
     }
 
     request(compute) {
@@ -492,6 +497,18 @@ class FakeIndexedDB {
         const store = {keyPath: ['conversationId', 'id'], indexes: new Map([['keptAt', 'keptAt']]), records: new Map()};
         this.databases.set(KEPT_DATABASE, {version: 1, stores: new Map([[KEPT_STORE, store]])});
         records.forEach(record => store.records.set(JSON.stringify([record.conversationId, record.id]), record));
+    }
+
+    images() {
+        const store = this.databases.get(KEPT_DATABASE)?.stores.get('images');
+        return store ? [...store.records.values()].sort((first, second) => first.url.localeCompare(second.url)) : [];
+    }
+
+    seedImages(images) {
+        const store = {keyPath: 'url', indexes: new Map([['keptAt', 'keptAt']]), records: new Map()};
+        this.databases.get(KEPT_DATABASE).stores.set('images', store);
+        this.databases.get(KEPT_DATABASE).version = 2;
+        images.forEach(image => store.records.set(JSON.stringify(image.url), image));
     }
 
     records() {
@@ -2469,6 +2486,7 @@ test('keeps the user messages Teams receives, without their deletions, and forge
         {conversationId: CHAT_ID},
     ]});
     assert.deepEqual(plain(outcome), {ok: true, result: {kept: 2}});
+    await settle();
     assert.deepEqual(env.indexedDB.records(), [
         {conversationId: CHAT_ID, id: '7', keptAt: NOW_MS, messagetype: 'RichText/Html', content: '<p>edited</p>', imdisplayname: 'Alice', composetime: '2026-10-21T07:12:44.0960000Z', files: ['rapport.pdf', 'notes.docx']},
         keptMessage(CHAT_ID, 'month', {keptAt: NOW_MS - 30 * DAY_MS}),
@@ -2626,4 +2644,37 @@ test('reports in the console the deleted messages it could not check, without as
     assert.equal(chatReads(env).length, 1);
     assert.equal(env.warnings.length, 1);
     assert.match(env.warnings[0], /^Deleted messages unavailable: /);
+});
+
+test('keeps the images Teams hosts in the kept messages, refreshes them without a download and forgets them after 30 days', async () => {
+    const hosted = id => `https://eu-api.asm.skype.com/v1/objects/0-weu-d13-${id}/views/imgo`;
+    const image = id => `<p><img itemtype="http://schema.skype.com/AMSImage" src="${hosted(id)}" alt="image"></p>`;
+    const env = environment({routes: {
+        [`GET ${hosted('new')}`]: imageResponse(200, 'image/png', [1, 2, 3]),
+        [`GET ${hosted('gone')}`]: imageResponse(404, 'application/json'),
+    }});
+    env.indexedDB.seed([]);
+    env.indexedDB.seedImages([
+        {url: hosted('known'), contentType: 'image/gif', data: 'R0lG', keptAt: NOW_MS - DAY_MS},
+        {url: hosted('expired'), contentType: 'image/png', data: 'AA==', keptAt: NOW_MS - 30 * DAY_MS - 1},
+    ]);
+    await env.teamsGraph({action: 'keep', messages: [
+        {conversationId: CHAT_ID, message: message('1', {content: image('new') + image('known') + image('new')})},
+        {conversationId: CHAT_ID, message: message('2', {content: image('gone') + '<img src="https://example.com/a.png">'})},
+    ]});
+    await settle();
+    assert.deepEqual(env.requests.filter(request => request.url.includes('.asm.skype.com')).map(request => [request.url, request.headers.Authorization]).sort(), [
+        [hosted('gone'), 'Bearer chat-token'], [hosted('new'), 'Bearer chat-token'],
+    ]);
+    assert.deepEqual(env.indexedDB.images(), [
+        {url: hosted('known'), contentType: 'image/gif', data: 'R0lG', keptAt: NOW_MS},
+        {url: hosted('new'), contentType: 'image/png', data: 'AQID', keptAt: NOW_MS},
+    ]);
+    assert.deepEqual(env.warnings, ['Kept images unavailable: Teams image download failed with HTTP 404']);
+    const before = env.requests.length;
+    assert.deepEqual(plain(await env.teamsGraph({action: 'images', urls: [hosted('new'), hosted('known')]})), {ok: true, result: [
+        {contentType: 'image/png', data: 'AQID'}, {contentType: 'image/gif', data: 'R0lG'},
+    ]});
+    assert.equal(env.requests.length, before);
+    assert.ok(env.indexedDB.connections.every(connection => connection.closed));
 });
