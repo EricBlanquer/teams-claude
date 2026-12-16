@@ -83,6 +83,15 @@
     var MESSAGE_TOOLTIP_FAILED = 'Message complet indisponible\u00A0: ';
     var MESSAGE_TOOLTIP_SEPARATOR = ' \u00B7 ';
     var MESSAGE_TOOLTIP_DELETED = 'Message supprim\u00E9';
+    var MESSAGE_RUNWAY_SELECTOR = '[data-tid="message-pane-list-runway"]';
+    var MESSAGE_ID_ATTRIBUTE = 'data-mid';
+    var MESSAGE_BODY_SELECTOR = '[data-tid="chat-pane-message"]';
+    var DELETED_MESSAGE_ATTRIBUTE = 'data-teams-assistant-deleted';
+    var DELETED_MESSAGES_STATE = '__teamsAssistantDeletedMessages';
+    var DELETED_MESSAGES_DELAY_MS = 500;
+    var DELETED_MESSAGES_FAILED = 'Deleted messages unavailable: ';
+    var DELETED_MESSAGE_INDENT_PX = 60;
+    var TRANSPARENT_COLOR = /^(transparent|rgba\(0, 0, 0, 0\))$/;
     var MESSAGE_TOOLTIP_SHOW_DELAY_MS = 400;
     var MESSAGE_TOOLTIP_HIDE_DELAY_MS = 200;
     var MESSAGE_TOOLTIP_CACHE_SIZE = 100;
@@ -607,6 +616,11 @@
             };
         });
         return records.length;
+    }
+
+    async function keptConversation(conversationId) {
+        var key = conversationKey(conversationId);
+        return keptMessageStore('readonly', function(store) { return storeResult(store.getAll(IDBKeyRange.bound([key], [key, []]))); });
     }
 
     async function keptMessages(conversationId, ids) {
@@ -1344,20 +1358,28 @@
         return time ? {row: row, marker: time, conversationId: time.id.slice(CHAT_LIST_TIME_PREFIX.length)} : null;
     }
 
-    async function fetchLastMessage(conversationId) {
-        var clients = {chat: await accessToken(CHAT_SERVICE_RESOURCE), chatService: chatServiceUrl()};
-        var conversation = await chatServiceRequest(clients, conversationPath(conversationId) + '?view=' + CONVERSATION_VIEW);
-        var last = conversation.lastMessage || {};
-        var deleted = !last.content;
-        var message = deleted ? (await keptMessages(conversationId, [last.id])).get(String(last.id)) : last;
-        if (!message || FULL_MESSAGE_TYPES.indexOf(message.messagetype) === -1 || !message.content) return null;
-        if (!deleted) await keepMessages([{conversationId: conversationId, message: message}]);
+    async function chatServiceClients() {
+        return {chat: await accessToken(CHAT_SERVICE_RESOURCE), chatService: chatServiceUrl()};
+    }
+
+    function messagePreview(message, deleted) {
         return {
             deleted: deleted,
             author: cleanName(message.imdisplayname || message.fromDisplayNameInToken) || null,
             time: isoTime(message.composetime) || isoTime(message.originalarrivaltime),
             html: message.messagetype === PLAIN_TEXT_MESSAGE_TYPE ? escapeHtml(message.content).replace(/\n/g, '<br>') : message.content,
         };
+    }
+
+    async function fetchLastMessage(conversationId) {
+        var clients = await chatServiceClients();
+        var conversation = await chatServiceRequest(clients, conversationPath(conversationId) + '?view=' + CONVERSATION_VIEW);
+        var last = conversation.lastMessage || {};
+        var deleted = !last.content;
+        var message = deleted ? (await keptMessages(conversationId, [last.id])).get(String(last.id)) : last;
+        if (!message || FULL_MESSAGE_TYPES.indexOf(message.messagetype) === -1 || !message.content) return null;
+        if (!deleted) await keepMessages([{conversationId: conversationId, message: message}]);
+        return messagePreview(message, deleted);
     }
 
     function lastMessage(state, entry) {
@@ -1416,6 +1438,24 @@
         });
     }
 
+    function messageFrame(html, theme, title, loaded) {
+        var frame = pageElement('iframe', 'display:block;width:100%;height:0;border:0;background:' + theme.background + ';');
+        frame.setAttribute('sandbox', 'allow-same-origin');
+        frame.setAttribute('tabindex', '-1');
+        frame.title = title;
+        var url = URL.createObjectURL(new Blob([
+            previewDocument(html, MESSAGE_TOOLTIP_POLICY, tooltipFrameStyles(theme), ''),
+        ], {type: 'text/html'}));
+        frame.addEventListener('load', function() {
+            var content = frameDocument(frame, url);
+            if (!content) return;
+            replaceMissingImages(content);
+            loaded(frame, content);
+        });
+        frame.src = url;
+        return {frame: frame, url: url};
+    }
+
     function revealMessageTooltip(tooltip, row) {
         var rect = row.getBoundingClientRect();
         var gap = MESSAGE_TOOLTIP_GAP_PX;
@@ -1439,22 +1479,13 @@
         }
         var header = tooltipHeader(message);
         if (header) tooltip.append(pageElement('p', 'margin:0 0 6px;color:' + theme.secondary + ';', header));
-        var frame = pageElement('iframe', 'display:block;width:100%;height:0;border:0;background:' + theme.background + ';');
-        frame.setAttribute('sandbox', 'allow-same-origin');
-        frame.setAttribute('tabindex', '-1');
-        frame.title = MESSAGE_TOOLTIP_TITLE;
-        var url = state.url = URL.createObjectURL(new Blob([
-            previewDocument(message.html, MESSAGE_TOOLTIP_POLICY, tooltipFrameStyles(theme), ''),
-        ], {type: 'text/html'}));
-        frame.addEventListener('load', function() {
-            var content = frameDocument(frame, url);
-            if (!content || state.tooltip !== tooltip) return;
-            replaceMissingImages(content);
+        var shown = messageFrame(message.html, theme, MESSAGE_TOOLTIP_TITLE, function(frame, content) {
+            if (state.tooltip !== tooltip) return;
             frame.style.height = Math.min(content.documentElement.scrollHeight, Math.floor(window.innerHeight * MESSAGE_TOOLTIP_HEIGHT_SHARE)) + 'px';
             revealMessageTooltip(tooltip, entry.row);
         });
-        frame.src = url;
-        tooltip.append(frame);
+        state.url = shown.url;
+        tooltip.append(shown.frame);
     }
 
     function hideMessageTooltip(state) {
@@ -1563,10 +1594,186 @@
         window[MESSAGE_TOOLTIP_STATE] = state;
     }
 
+    function displayedChat() {
+        try {
+            var conversation = displayedConversation();
+            return conversation.kind === 'chat' ? conversation : null;
+        } catch (ex) {
+            return null;
+        }
+    }
+
+    function runwayMessageId(child) {
+        if (child.hasAttribute(DELETED_MESSAGE_ATTRIBUTE)) return child.getAttribute(DELETED_MESSAGE_ATTRIBUTE);
+        var message = child.querySelector('[' + MESSAGE_ID_ATTRIBUTE + ']');
+        return message ? message.getAttribute(MESSAGE_ID_ATTRIBUTE) : null;
+    }
+
+    function displayedMessages(runway) {
+        return Array.from(runway.children)
+            .filter(function(child) { return !child.hasAttribute(DELETED_MESSAGE_ATTRIBUTE); })
+            .map(function(child) { return {element: child, id: runwayMessageId(child)}; })
+            .filter(function(entry) { return entry.id; });
+    }
+
+    function neighbourMessageId(element, direction) {
+        for (var node = element[direction]; node; node = node[direction]) {
+            var id = runwayMessageId(node);
+            if (id) return Number(id);
+        }
+        return null;
+    }
+
+    function placedInOrder(block, id) {
+        var previous = neighbourMessageId(block, 'previousElementSibling');
+        var next = neighbourMessageId(block, 'nextElementSibling');
+        return previous !== null && previous < id && (next === null || next > id);
+    }
+
+    function precedingMessage(runway, id) {
+        return Array.from(runway.children).reduce(function(found, child) {
+            var childId = Number(runwayMessageId(child));
+            return childId && childId < id && (!found || childId > found.id) ? {element: child, id: childId} : found;
+        }, null).element;
+    }
+
+    async function deletedRecords(state, conversationId, displayed) {
+        var first = Math.min.apply(null, displayed.map(function(entry) { return Number(entry.id); }));
+        var shown = new Set(displayed.map(function(entry) { return entry.id; }));
+        var key = conversationKey(conversationId) + THREAD_SEPARATOR;
+        var missing = (await keptConversation(conversationId)).filter(function(record) {
+            return Number(record.id) > first && !shown.has(record.id);
+        });
+        var unknown = missing.filter(function(record) { return !state.deleted.has(key + record.id); });
+        if (unknown.length) {
+            var clients = await chatServiceClients();
+            var messages = await Promise.all(unknown.map(function(record) { return conversationMessage(clients, conversationId, record.id); }));
+            messages.forEach(function(message) {
+                if ((message.properties || {}).deletetime) state.deleted.add(key + String(message.id));
+            });
+        }
+        return missing
+            .filter(function(record) { return state.deleted.has(key + record.id); })
+            .sort(function(first, second) { return Number(first.id) - Number(second.id); });
+    }
+
+    function paneBackground(element) {
+        for (var node = element; node; node = node.parentElement) {
+            var color = getComputedStyle(node).backgroundColor;
+            if (color && !TRANSPARENT_COLOR.test(color) && !UNSAFE_THEME_VALUE.test(color)) return color;
+        }
+        return null;
+    }
+
+    function deletedMessageLook(runway) {
+        var theme = tooltipTheme(runway);
+        var body = runway.querySelector(MESSAGE_BODY_SELECTOR);
+        var rect = body ? body.getBoundingClientRect() : null;
+        return {
+            theme: Object.assign({}, theme, {background: paneBackground(runway) || theme.background, foreground: theme.secondary}),
+            indent: rect && rect.width ? Math.round(rect.left - runway.getBoundingClientRect().left) : DELETED_MESSAGE_INDENT_PX,
+        };
+    }
+
+    function deletedMessageBlock(record, look) {
+        var preview = messagePreview(record, true);
+        var block = pageElement('div', 'padding:2px 24px 6px ' + look.indent + 'px;');
+        block.setAttribute(DELETED_MESSAGE_ATTRIBUTE, record.id);
+        block.append(pageElement('p', 'margin:0 0 2px;font-size:12px;font-style:italic;color:' + look.theme.secondary + ';', tooltipHeader(preview)));
+        var shown = messageFrame(preview.html, look.theme, MESSAGE_TOOLTIP_DELETED, function(frame, content) {
+            frame.style.height = content.documentElement.scrollHeight + 'px';
+        });
+        block.append(shown.frame);
+        return {block: block, url: shown.url};
+    }
+
+    function dropDeletedMessage(state, id) {
+        var entry = state.blocks.get(id);
+        entry.block.remove();
+        URL.revokeObjectURL(entry.url);
+        state.blocks.delete(id);
+    }
+
+    function placeDeletedMessages(state, runway, records) {
+        var wanted = new Set(records.map(function(record) { return record.id; }));
+        Array.from(state.blocks.keys()).forEach(function(id) {
+            if (!wanted.has(id) || !runway.contains(state.blocks.get(id).block)) dropDeletedMessage(state, id);
+        });
+        var look = null;
+        records.forEach(function(record) {
+            var id = Number(record.id);
+            if (state.blocks.has(record.id)) {
+                if (placedInOrder(state.blocks.get(record.id).block, id)) return;
+                dropDeletedMessage(state, record.id);
+            }
+            look = look || deletedMessageLook(runway);
+            var entry = deletedMessageBlock(record, look);
+            state.blocks.set(record.id, entry);
+            precedingMessage(runway, id).after(entry.block);
+        });
+    }
+
+    async function refreshDeletedMessages(state) {
+        var runway = document.querySelector(MESSAGE_RUNWAY_SELECTOR);
+        var conversation = runway ? displayedChat() : null;
+        var displayed = conversation ? displayedMessages(runway) : [];
+        if (!displayed.length) {
+            state.signature = null;
+            Array.from(state.blocks.keys()).forEach(function(id) { dropDeletedMessage(state, id); });
+            return;
+        }
+        var signature = conversation.conversationId + THREAD_SEPARATOR + displayed.map(function(entry) { return entry.id; }).join(THREAD_SEPARATOR);
+        if (signature !== state.signature) {
+            state.signature = signature;
+            state.records = [];
+            var records = await deletedRecords(state, conversation.conversationId, displayed);
+            if (state.signature !== signature) return;
+            state.records = records;
+        }
+        placeDeletedMessages(state, runway, state.records);
+    }
+
+    async function showDeletedMessages(state) {
+        if (state.running) {
+            state.again = true;
+            return;
+        }
+        state.running = true;
+        try {
+            await refreshDeletedMessages(state);
+        } catch (ex) {
+            console.warn(DELETED_MESSAGES_FAILED + ex.message);
+        } finally {
+            state.running = false;
+            if (state.again) {
+                state.again = false;
+                scheduleDeletedMessages(state);
+            }
+        }
+    }
+
+    function scheduleDeletedMessages(state) {
+        if (state.timer) return;
+        state.timer = setTimeout(function() {
+            state.timer = null;
+            showDeletedMessages(state);
+        }, DELETED_MESSAGES_DELAY_MS);
+    }
+
+    function installDeletedMessages() {
+        var state = window[DELETED_MESSAGES_STATE] || {deleted: new Set(), blocks: new Map(), records: [], signature: null};
+        if (state.observer) state.observer.disconnect();
+        state.observer = new MutationObserver(function() { scheduleDeletedMessages(state); });
+        state.observer.observe(document.body, {childList: true, subtree: true});
+        window[DELETED_MESSAGES_STATE] = state;
+        showDeletedMessages(state);
+    }
+
     window[DISPLAYED_CONVERSATION] = displayedConversation;
     installPromptCapture();
     installMessageLinks();
     installMessageTooltips();
+    installDeletedMessages();
 
     return async function teamsGraph(request) {
         try {

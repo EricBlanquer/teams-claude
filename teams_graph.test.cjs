@@ -151,6 +151,15 @@ class FakeElement {
         return this.rect;
     }
 
+    get parentElement() {
+        return this.parent instanceof FakeElement ? this.parent : null;
+    }
+
+    get nextElementSibling() {
+        const siblings = this.parent ? this.parent.children.filter(node => node instanceof FakeElement) : [];
+        return siblings[siblings.indexOf(this) + 1] || null;
+    }
+
     get previousElementSibling() {
         const siblings = this.parent ? this.parent.children.filter(node => node instanceof FakeElement) : [];
         return siblings[siblings.indexOf(this) - 1] || null;
@@ -427,6 +436,13 @@ class FakeObjectStore {
         return this.request(() => structuredClone(this.store.records.get(JSON.stringify(key))));
     }
 
+    getAll(range) {
+        return this.request(() => [...this.store.records.values()]
+            .filter(record => record.conversationId === range.lower[0] && range.upper[0] === range.lower[0] && Array.isArray(range.upper[1]))
+            .sort((first, second) => first.id.localeCompare(second.id))
+            .map(record => structuredClone(record)));
+    }
+
     index(name) {
         const path = this.store.indexes.get(name);
         return {
@@ -508,6 +524,7 @@ function environment({
     const revoked = [];
     const copied = [];
     const observers = [];
+    const warnings = [];
     const indexedDB = new FakeIndexedDB();
     const graphObjects = {[ME_URL]: found({id: 'me', displayName: 'Eric Blanquer'}), ...graph};
     const allRoutes = {
@@ -538,7 +555,7 @@ function environment({
             title: documentTitle,
             activeElement: null,
             querySelectorAll: selector => (selector === '[data-track-thread-id]' ? elements : []),
-            querySelector: selector => (selector === '[data-tid="chat-title"]' ? title : null),
+            querySelector: selector => (selector === '[data-tid="chat-title"]' ? title : context.document.body.querySelector(selector)),
             createElement: tag => new FakeElement(context.document, tag),
             createElementNS: (namespace, tag) => new FakeElement(context.document, tag),
             getElementById: id => context.document.body.descendants().find(node => node.id === id) || null,
@@ -559,7 +576,8 @@ function environment({
         },
         Node: {ELEMENT_NODE},
         getComputedStyle: element => ({
-            getPropertyValue: name => (element.className.split(' ').includes('fui-FluentProvider') ? themeVariables[name] ?? '' : ''),
+            backgroundColor: element.backgroundColor ?? 'rgba(0, 0, 0, 0)',
+            getPropertyValue: name => (String(element.className || '').split(' ').includes('fui-FluentProvider') ? themeVariables[name] ?? '' : ''),
         }),
         KeyboardEvent: class {
             constructor(type, init) {
@@ -586,7 +604,8 @@ function environment({
             return typeof route === 'function' ? route(url, init) : route;
         },
         indexedDB,
-        IDBKeyRange: {upperBound: (upper, upperOpen = false) => ({upper, upperOpen})},
+        IDBKeyRange: {upperBound: (upper, upperOpen = false) => ({upper, upperOpen}), bound: (lower, upper) => ({lower, upper})},
+        console: {warn: message => warnings.push(message)},
         URLSearchParams, TextEncoder, TextDecoder, crypto, Date, btoa, atob,
     };
     context.Date = class extends Date {
@@ -599,13 +618,14 @@ function environment({
     const teamsGraph = vm.runInContext(source, context);
     const dialog = () => context.document.getElementById(DIALOG_ID);
     return {
-        teamsGraph, requests, writes, window, listeners, removed, timers, blobs, revoked, copied, observers, document: context.document, dialog, indexedDB,
+        teamsGraph, requests, writes, window, listeners, removed, timers, blobs, revoked, copied, observers, warnings, document: context.document, dialog, indexedDB,
         button: label => dialog().descendants().find(node => node.tagName === 'BUTTON' && node.textContent === label),
         frame: () => dialog().descendants().find(node => node.tagName === 'IFRAME'),
         texts: () => dialog().descendants().filter(node => node.tagName === 'P' && !node.hidden).map(node => node.textContent),
         expire: () => timers.filter(Boolean).forEach(timer => timer.callback()),
         press: event => listeners.filter(entry => entry.type === 'keydown').forEach(entry => entry.listener({key: 'Enter', ...event})),
         fire: (type, event) => listeners.filter(entry => entry.type === type).forEach(entry => entry.listener(event)),
+        reinstall: () => vm.runInContext(source, context),
         setDisplayed: (newElements, newTitle) => {
             elements = newElements;
             title = newTitle;
@@ -960,7 +980,7 @@ function messageActions(env, surfaceId = `${MESSAGE_ID}-popover-surface`, props 
     more.id = MORE_ID;
     surface.append(more);
     env.document.body.append(surface);
-    env.observers.at(-1).added(surface);
+    env.window.__teamsAssistantMessageLinkObserver.added(surface);
     return {surface, more};
 }
 
@@ -978,7 +998,7 @@ function openMenu(env, triggerId = MORE_ID, tids = [COPY_LINK_TID, SAVE_TID]) {
     menu.append(...tids.map(tid => menuItem(env, tid)));
     popover.append(menu);
     env.document.body.append(popover);
-    env.observers.at(-1).added(popover);
+    env.window.__teamsAssistantMessageLinkObserver.added(popover);
     return menu;
 }
 
@@ -1009,7 +1029,7 @@ function linkState(item) {
 
 test('adds one link item after the copy link of each message menu', () => {
     const env = environment();
-    const observer = env.observers.at(-1);
+    const observer = env.window.__teamsAssistantMessageLinkObserver;
     assert.equal(observer.target, env.document.body);
     assert.deepEqual(plain(observer.options), {childList: true, subtree: true});
     messageActions(env);
@@ -1035,7 +1055,7 @@ test('puts the link item first when the menu has no copy link and fills a menu p
     assert.equal(linkItems(empty).length, 0);
     const save = menuItem(env, SAVE_TID);
     empty.append(save);
-    env.observers.at(-1).added(save);
+    env.window.__teamsAssistantMessageLinkObserver.added(save);
     assert.deepEqual(menuTids(empty), [LINK_TID, SAVE_TID]);
 });
 
@@ -1113,7 +1133,8 @@ test('shows in the menu why the link could not be copied', async () => {
 
 test('replaces the previous message link observer and equips open menus on every evaluation', () => {
     const env = environment();
-    const previous = env.observers.at(-1);
+    const previous = env.window.__teamsAssistantMessageLinkObserver;
+    const previousDeleted = env.window.__teamsAssistantDeletedMessages.observer;
     messageActions(env);
     const menu = openMenu(env);
     linkItems(menu)[0].remove();
@@ -1129,6 +1150,10 @@ test('replaces the previous message link observer and equips open menus on every
     })));
     assert.equal(previous.disconnected, true);
     assert.equal(env.window.__teamsAssistantMessageLinkObserver, observers[0]);
+    assert.equal(previousDeleted.disconnected, true);
+    assert.equal(env.window.__teamsAssistantDeletedMessages.observer, observers[1]);
+    assert.equal(observers[1].target, env.document.body);
+    assert.deepEqual(plain(observers[1].options), {childList: true, subtree: true});
     assert.deepEqual(menuTids(menu), [COPY_LINK_TID, LINK_TID, SAVE_TID]);
 });
 
@@ -2448,4 +2473,126 @@ test('reads the text kept before a message was deleted and keeps the messages it
         ['3', '<p>Oups, mauvais fil</p>', NOW_MS - DAY_MS],
         ['4', 'autre', NOW_MS - DAY_MS],
     ]);
+});
+
+const DELETED_ATTRIBUTE = 'data-teams-assistant-deleted';
+
+function messagePane(env, ids, conversationId = CHAT_ID) {
+    const provider = fakeElement(env, 'div', {}, 'fui-FluentProvider r1');
+    provider.backgroundColor = 'rgb(31, 31, 31)';
+    const runway = fakeElement(env, 'div', {'data-tid': 'message-pane-list-runway'});
+    runway.rect = {left: 468, width: 1438};
+    const items = new Map();
+    ids.forEach(id => {
+        const item = fakeElement(env, 'div', {}, 'fui-Flex');
+        if (id) {
+            const message = fakeElement(env, 'div', {'data-mid': id});
+            const body = fakeElement(env, 'div', {'data-tid': 'chat-pane-message'});
+            body.rect = {left: 528, width: 1350};
+            message.append(body);
+            item.append(message);
+            items.set(id, item);
+        }
+        runway.append(item);
+    });
+    provider.append(runway);
+    env.document.body.append(provider);
+    env.setDisplayed([threadElement(conversationId, 'chat')], null);
+    return {runway, items};
+}
+
+async function refreshPane(env) {
+    await settle();
+    env.window.__teamsAssistantDeletedMessages.observer.callback([]);
+    const pending = pendingTimers(env, 500);
+    assert.ok(pending.length <= 1);
+    pending.forEach(timer => {
+        env.timers[env.timers.indexOf(timer)] = null;
+        timer.callback();
+    });
+    await settle();
+}
+
+function paneLayout(runway) {
+    return runway.children.map(child => child.getAttribute(DELETED_ATTRIBUTE) ?? child.querySelector('[data-mid]')?.getAttribute('data-mid') ?? 'separator');
+}
+
+function messageRoute(id, properties = {}) {
+    return [`GET ${conversationUrl(CHAT_ID)}/messages/${id}`, jsonResponse(200, {id, messagetype: 'RichText/Html', content: properties.deletetime ? '' : `<p>${id}</p>`, properties})];
+}
+
+test('shows greyed in the conversation, at their place, the messages deleted after Teams delivered them', async () => {
+    const deleted = {deletetime: String(NOW_MS)};
+    const env = environment({themeVariables: DARK_THEME, routes: Object.fromEntries([
+        messageRoute('1796000000250', deleted), messageRoute('1796000000300', deleted), messageRoute('1796000000350'),
+        messageRoute('1796000000400', deleted), messageRoute('1796000000450', deleted),
+    ])});
+    env.indexedDB.seed([
+        keptMessage(CHAT_ID, '1796000000100'),
+        keptMessage(CHAT_ID, '1796000000200'),
+        keptMessage(CHAT_ID, '1796000000250', {content: '<p>Premier message supprim\u00E9</p>', composetime: COMPOSE_TIME}),
+        keptMessage(CHAT_ID, '1796000000300'),
+        keptMessage(CHAT_ID, '1796000000350'),
+        keptMessage(CHAT_ID, '1796000000400', {messagetype: 'Text', content: 'a < b'}),
+        keptMessage(CHAT_ID, '1796000000450'),
+        keptMessage(CHANNEL_ID, '1796000000260'),
+    ]);
+    const {runway, items} = messagePane(env, ['1796000000200', null, '1796000000300', '1796000000350']);
+    items.get('1796000000350').remove();
+    await refreshPane(env);
+    assert.deepEqual(chatReads(env).map(request => request.url.split('/').at(-1)), ['1796000000250', '1796000000350', '1796000000400', '1796000000450']);
+    assert.deepEqual(paneLayout(runway), ['1796000000200', '1796000000250', 'separator', '1796000000300', '1796000000400', '1796000000450']);
+    const block = runway.children[1];
+    assert.equal(block.style.cssText, 'padding:2px 24px 6px 60px;');
+    const time = new Date(COMPOSE_TIME).toLocaleString(undefined, {dateStyle: 'short', timeStyle: 'short'});
+    assert.equal(block.children[0].textContent, `Message supprim\u00E9 \u00B7 Alice \u00B7 ${time}`);
+    assert.match(block.children[0].style.cssText, /font-style:italic;color:#adadad;/);
+    const frame = block.children[1];
+    assert.deepEqual([frame.getAttribute('sandbox'), frame.getAttribute('tabindex'), frame.title], ['allow-same-origin', '-1', 'Message supprim\u00E9']);
+    assert.match(frame.style.cssText, /background:rgb\(31, 31, 31\);/);
+    const page = env.blobs[0].content;
+    assert.match(page, /body\{min-height:0;padding:0;background:rgb\(31, 31, 31\);color:#adadad;/);
+    assert.ok(page.endsWith('<body><p>Premier message supprim\u00E9</p></body></html>'));
+    assert.ok(env.blobs[1].content.endsWith('<body>a &lt; b</body></html>'));
+    loadFrame(env, block, 48);
+    assert.equal(frame.style.height, '48px');
+    await refreshPane(env);
+    assert.equal(chatReads(env).length, 4);
+    assert.equal(runway.children[1], block);
+    items.get('1796000000300').remove();
+    await refreshPane(env);
+    assert.deepEqual(chatReads(env).map(request => request.url.split('/').at(-1)).slice(4), ['1796000000300', '1796000000350']);
+    assert.deepEqual(paneLayout(runway), ['1796000000200', '1796000000250', '1796000000300', 'separator', '1796000000400', '1796000000450']);
+    assert.equal(runway.children[1], block);
+    assert.deepEqual(env.revoked, []);
+    assert.deepEqual(env.warnings, []);
+});
+
+test('shows the deleted messages as soon as it is installed, then takes them away from a channel', async () => {
+    const env = environment({themeVariables: DARK_THEME, routes: Object.fromEntries([messageRoute('1796000000250', {deletetime: String(NOW_MS)})])});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250'), keptMessage(CHANNEL_ID, '1796000000250')]);
+    const {runway} = messagePane(env, ['1796000000200']);
+    await settle();
+    env.reinstall();
+    await settle();
+    assert.deepEqual(paneLayout(runway), ['1796000000200', '1796000000250']);
+    env.setDisplayed([threadElement(CHANNEL_ID, 'topic')], null);
+    await refreshPane(env);
+    assert.deepEqual(paneLayout(runway), ['1796000000200']);
+    assert.deepEqual(env.revoked, ['blob:preview-1']);
+    assert.equal(chatReads(env).length, 1);
+    assert.equal(env.requests.filter(request => request.url.includes('/messages/')).length, 1);
+});
+
+test('reports in the console the deleted messages it could not check, without asking again until the conversation changes', async () => {
+    const env = environment({routes: {[`GET ${conversationUrl(CHAT_ID)}/messages/1796000000250`]: jsonResponse(500, {message: 'boom'})}});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796000000250')]);
+    const {runway, items} = messagePane(env, ['1796000000200', '1796000000300']);
+    items.get('1796000000300').remove();
+    await refreshPane(env);
+    await refreshPane(env);
+    assert.deepEqual(paneLayout(runway), ['1796000000200']);
+    assert.equal(chatReads(env).length, 1);
+    assert.equal(env.warnings.length, 1);
+    assert.match(env.warnings[0], /^Deleted messages unavailable: /);
 });
