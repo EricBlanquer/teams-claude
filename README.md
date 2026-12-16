@@ -115,6 +115,7 @@ The terminal sends Alt+Up explicitly because xterm.js otherwise maps it to Ctrl+
 - HTTP(S) links in both terminals open directly in the default browser through the local backend, with either a click or Ctrl+click, including OSC 8 hyperlinks printed by the assistants
 - Graceful Teams shutdown (saves window position/size)
 - Auto-detection of Teams installation (deb or flatpak)
+- `TEAMS_FLATPAK_APP_PATH`, when set, replaces the flatpak's `/app` (`flatpak run --app-path=...`), to run a locally patched copy of Teams for Linux
 - Background injection (Teams is usable while the terminal loads)
 - Local terminal backend bound to `127.0.0.1` with the Teams web origin required for WebSocket connections
 - **Home directory** — new Claude and Codex conversations start from `~` with Teams-specific instructions

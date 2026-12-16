@@ -46,7 +46,7 @@ FLATPAK_APP="com.github.IsmaelMartinez.teams_for_linux"
 if [ -x "/opt/teams-for-linux/teams-for-linux" ]; then
     TEAMS_CMD="/opt/teams-for-linux/teams-for-linux --ozone-platform=x11 --remote-debugging-port=$DEBUG_PORT"
 elif flatpak info "$FLATPAK_APP" &>/dev/null; then
-    TEAMS_CMD="flatpak run $FLATPAK_APP --remote-debugging-port=$DEBUG_PORT"
+    TEAMS_CMD="flatpak run ${TEAMS_FLATPAK_APP_PATH:+--app-path=$TEAMS_FLATPAK_APP_PATH} $FLATPAK_APP --remote-debugging-port=$DEBUG_PORT"
 else
     echo "ERROR: Teams for Linux not found (neither deb nor flatpak)"
     echo "Install it from: https://github.com/IsmaelMartinez/teams-for-linux?tab=readme-ov-file#installation"
