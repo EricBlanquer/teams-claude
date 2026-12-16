@@ -610,6 +610,11 @@ class WatchEventsTest(unittest.TestCase):
         self.assertEqual(events[0]["text"], "b2")
         self.assertEqual(events[2]["files"], ["x.log"])
 
+    def test_reports_a_deleted_message_with_the_text_kept_before_its_deletion(self):
+        known = {}
+        teams_graph.watch_events(known, [message("1", "a")], None)
+        self.assertEqual(teams_graph.watch_events(known, [message("1", "a", deleted=True)], "1"), [{"event": "deleted", **message("1", "a", deleted=True)}])
+
     def test_reports_a_changed_attachment_list(self):
         known = {}
         teams_graph.watch_events(known, [message("1", "a")], None)

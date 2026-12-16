@@ -26,6 +26,10 @@ const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const ELEMENT_NODE = 1;
 const VIEWPORT_WIDTH = 1920;
 const VIEWPORT_HEIGHT = 1016;
+const KEPT_DATABASE = 'teams-assistant-kept-messages';
+const KEPT_STORE = 'messages';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const NOW_MS = NOW_SECONDS * 1000;
 
 class FakeText {
     constructor(data) {
@@ -341,6 +345,149 @@ class FakeMutationObserver {
     }
 }
 
+class FakeConnection {
+    constructor(database) {
+        this.database = database;
+        this.closed = false;
+    }
+
+    createObjectStore(name, {keyPath}) {
+        const store = {keyPath, indexes: new Map(), records: new Map()};
+        this.database.stores.set(name, store);
+        return {createIndex: (indexName, indexPath) => store.indexes.set(indexName, indexPath)};
+    }
+
+    transaction(name, mode) {
+        if (this.closed) throw new Error('The database connection is closed');
+        return new FakeTransaction(this.database.stores.get(name), mode);
+    }
+
+    close() {
+        this.closed = true;
+    }
+}
+
+class FakeTransaction {
+    constructor(store, mode) {
+        this.store = store;
+        this.mode = mode;
+        this.pending = 0;
+        this.done = false;
+        this.settle();
+    }
+
+    objectStore() {
+        return new FakeObjectStore(this);
+    }
+
+    schedule(work) {
+        this.pending++;
+        setImmediate(() => {
+            this.pending--;
+            work();
+            this.settle();
+        });
+    }
+
+    settle() {
+        setImmediate(() => {
+            if (this.pending || this.done) return;
+            this.done = true;
+            this.oncomplete?.();
+        });
+    }
+}
+
+class FakeObjectStore {
+    constructor(transaction) {
+        this.transaction = transaction;
+        this.store = transaction.store;
+    }
+
+    key(record) {
+        return JSON.stringify(this.store.keyPath.map(path => record[path]));
+    }
+
+    request(compute) {
+        const request = {};
+        this.transaction.schedule(() => {
+            request.result = compute();
+            request.onsuccess?.();
+        });
+        return request;
+    }
+
+    put(record) {
+        if (this.transaction.mode !== 'readwrite') throw new Error('The transaction is read-only');
+        const copy = structuredClone(record);
+        return this.request(() => this.store.records.set(this.key(copy), copy) && undefined);
+    }
+
+    get(key) {
+        return this.request(() => structuredClone(this.store.records.get(JSON.stringify(key))));
+    }
+
+    index(name) {
+        const path = this.store.indexes.get(name);
+        return {
+            openCursor: range => {
+                const request = {};
+                const matching = [...this.store.records.values()]
+                    .filter(record => (range.upperOpen ? record[path] < range.upper : record[path] <= range.upper))
+                    .sort((first, second) => first[path] - second[path]);
+                let position = 0;
+                const step = () => this.transaction.schedule(() => {
+                    const record = matching[position++];
+                    request.result = record ? {value: record, delete: () => this.store.records.delete(this.key(record)), continue: step} : null;
+                    request.onsuccess?.();
+                });
+                step();
+                return request;
+            },
+        };
+    }
+}
+
+class FakeIndexedDB {
+    constructor() {
+        this.databases = new Map();
+        this.connections = [];
+    }
+
+    open(name, version) {
+        const request = {};
+        setImmediate(() => {
+            let database = this.databases.get(name);
+            const upgrade = !database || database.version < version;
+            if (!database) {
+                database = {version, stores: new Map()};
+                this.databases.set(name, database);
+            }
+            database.version = version;
+            request.result = new FakeConnection(database);
+            this.connections.push(request.result);
+            if (upgrade) request.onupgradeneeded?.();
+            request.onsuccess?.();
+        });
+        return request;
+    }
+
+    seed(records) {
+        const store = {keyPath: ['conversationId', 'id'], indexes: new Map([['keptAt', 'keptAt']]), records: new Map()};
+        this.databases.set(KEPT_DATABASE, {version: 1, stores: new Map([[KEPT_STORE, store]])});
+        records.forEach(record => store.records.set(JSON.stringify([record.conversationId, record.id]), record));
+    }
+
+    records() {
+        const store = this.databases.get(KEPT_DATABASE)?.stores.get(KEPT_STORE);
+        return store ? [...store.records.values()].sort((first, second) => `${first.conversationId} ${first.id}`.localeCompare(`${second.conversationId} ${second.id}`)) : [];
+    }
+}
+
+function keptMessage(conversationId, id, extra = {}) {
+    return {conversationId, id, messagetype: 'RichText/Html', content: `<p>${id}</p>`, imdisplayname: 'Alice', keptAt: NOW_MS - DAY_MS, ...extra};
+}
+
 function environment({
     credentials = VALID_TOKENS, regions = [CHAT_SERVICE], conversations = DEFAULT_CONVERSATIONS, graph = {}, routes = {},
     elements = [], title = null, documentTitle = 'Chat | Teams', clipboardError = null, storage = [], cookie = '', themeVariables = {},
@@ -361,6 +508,7 @@ function environment({
     const revoked = [];
     const copied = [];
     const observers = [];
+    const indexedDB = new FakeIndexedDB();
     const graphObjects = {[ME_URL]: found({id: 'me', displayName: 'Eric Blanquer'}), ...graph};
     const allRoutes = {
         [`POST ${GRAPH}/$batch`]: (url, init) => jsonResponse(200, {
@@ -437,6 +585,8 @@ function environment({
             if (!route) throw new Error(`Unexpected request ${init.method} ${url}`);
             return typeof route === 'function' ? route(url, init) : route;
         },
+        indexedDB,
+        IDBKeyRange: {upperBound: (upper, upperOpen = false) => ({upper, upperOpen})},
         URLSearchParams, TextEncoder, TextDecoder, crypto, Date, btoa, atob,
     };
     context.Date = class extends Date {
@@ -449,7 +599,7 @@ function environment({
     const teamsGraph = vm.runInContext(source, context);
     const dialog = () => context.document.getElementById(DIALOG_ID);
     return {
-        teamsGraph, requests, writes, window, listeners, removed, timers, blobs, revoked, copied, observers, document: context.document, dialog,
+        teamsGraph, requests, writes, window, listeners, removed, timers, blobs, revoked, copied, observers, document: context.document, dialog, indexedDB,
         button: label => dialog().descendants().find(node => node.tagName === 'BUTTON' && node.textContent === label),
         frame: () => dialog().descendants().find(node => node.tagName === 'IFRAME'),
         texts: () => dialog().descendants().filter(node => node.tagName === 'P' && !node.hidden).map(node => node.textContent),
@@ -1080,6 +1230,10 @@ test('shows the full last message of a chat list conversation beside its row, in
     assert.match(page, /body\{min-height:0;padding:0;background:#292929;color:#ffffff;font-family:"Segoe UI", sans-serif\}/);
     assert.match(page, /pre,codeblock\{background:#1f1f1f\}.*a,span\[itemtype\$="\/Mention"\]\{color:#7f85f5\}a\{pointer-events:none\}/);
     assert.ok(page.endsWith(`<body>${FULL_HTML}</body></html>`));
+    assert.deepEqual(env.indexedDB.records(), [{
+        conversationId: CHAT_ID, id: '1796832307353', keptAt: NOW_MS, messagetype: 'RichText/Html', content: FULL_HTML,
+        imdisplayname: 'Maxime Milland', composetime: COMPOSE_TIME,
+    }]);
     loadFrame(env, shown);
     assert.equal(frame.style.height, `${Math.floor(VIEWPORT_HEIGHT * 0.6)}px`);
     assert.deepEqual([shown.style.left, shown.style.top, shown.style.visibility], ['460px', '263px', 'visible']);
@@ -1127,6 +1281,44 @@ test('shows a complete preview too, and nothing for a last message that is not a
     env.fire('mouseover', {target: {}});
     env.fire('mouseover', {target: null});
     assert.deepEqual(pendingTimers(env, 400), []);
+});
+
+function timeRow(env, time = '14:06', conversationId = CHAT_ID) {
+    const provider = fakeElement(env, 'div', {}, 'fui-FluentProvider r1');
+    const row = fakeElement(env, 'div', {}, 'fui-TreeItemLayout ryb8khq');
+    row.rect = {left: 84, right: 452, top: 263, bottom: 315};
+    const marker = fakeElement(env, 'div');
+    marker.id = `time-chat-list-item_${conversationId}`;
+    marker.textContent = time;
+    row.append(marker);
+    provider.append(row);
+    env.document.body.append(provider);
+    return {row, marker};
+}
+
+test('shows the text kept before the last message was deleted, beside a row that lost its preview', async () => {
+    const env = tooltipEnvironment({message: lastUserMessage('')});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '1796832307353', {content: FULL_HTML, imdisplayname: 'Maxime Milland', composetime: COMPOSE_TIME})]);
+    const {marker} = timeRow(env);
+    const elsewhere = fakeElement(env, 'div');
+    env.document.body.append(elsewhere);
+    const shown = await hover(env, marker);
+    const time = new Date(COMPOSE_TIME).toLocaleString(undefined, {dateStyle: 'short', timeStyle: 'short'});
+    assert.equal(shown.children[0].textContent, `Message supprim\u00E9 \u00B7 Maxime Milland \u00B7 ${time}`);
+    assert.ok(env.blobs.at(-1).content.endsWith(`<body>${FULL_HTML}</body></html>`));
+    assert.equal(env.indexedDB.records().length, 1);
+    leave(env, elsewhere);
+    await hover(env, marker);
+    assert.equal(chatReads(env).length, 1);
+    leave(env, elsewhere);
+    marker.textContent = '14:09';
+    await hover(env, marker);
+    assert.equal(chatReads(env).length, 2);
+    assert.ok(env.indexedDB.connections.every(connection => connection.closed));
+    const forgotten = tooltipEnvironment({message: lastUserMessage('')});
+    assert.equal(await hover(forgotten, timeRow(forgotten).marker), null);
+    const unnamed = tooltipEnvironment({message: {lastMessage: {messagetype: 'RichText/Html', content: ''}}});
+    assert.equal(await hover(unnamed, timeRow(unnamed).marker), null);
 });
 
 test('keeps the tooltip while the pointer is on its row or on the tooltip, and hides it once the pointer has left', async () => {
@@ -2206,4 +2398,54 @@ test('downloads no file without asking for a token', async () => {
     assert.deepEqual(plain(await env.teamsGraph({action: 'files', files: []})), {ok: true, result: []});
     assert.deepEqual(plain(await env.teamsGraph({action: 'files'})), {ok: true, result: []});
     assert.deepEqual(env.requests, []);
+});
+
+test('keeps the user messages Teams receives, without their deletions, and forgets them 30 days after keeping them', async () => {
+    const env = environment();
+    env.indexedDB.seed([
+        keptMessage(CHAT_ID, 'expired', {keptAt: NOW_MS - 30 * DAY_MS - 1}),
+        keptMessage(CHAT_ID, 'month', {keptAt: NOW_MS - 30 * DAY_MS}),
+        keptMessage(CHAT_ID, '7', {content: '<p>original</p>'}),
+    ]);
+    const outcome = await env.teamsGraph({action: 'keep', messages: [
+        {conversationId: CHAT_ID, message: message('7', {content: '<p>edited</p>', from: 'contact', properties: {edittime: 1}})},
+        {conversationId: `${CHANNEL_ID};messageid=100`, message: message('8', {messagetype: 'Text', content: 'reply', imdisplayname: '', fromDisplayNameInToken: 'Bob'})},
+        {conversationId: CHAT_ID, message: message('7', {content: '', properties: {deletetime: 2}})},
+        {conversationId: CHAT_ID, message: message('9', {content: '', properties: {deletetime: 1}})},
+        {conversationId: CHAT_ID, message: {id: '10', messagetype: 'Control/Typing', content: 'typing'}},
+        {conversationId: CHAT_ID, message: message(undefined)},
+        {conversationId: CHAT_ID},
+    ]});
+    assert.deepEqual(plain(outcome), {ok: true, result: {kept: 2}});
+    assert.deepEqual(env.indexedDB.records(), [
+        {conversationId: CHAT_ID, id: '7', keptAt: NOW_MS, messagetype: 'RichText/Html', content: '<p>edited</p>', imdisplayname: 'Alice', composetime: '2026-10-21T07:12:44.0960000Z'},
+        keptMessage(CHAT_ID, 'month', {keptAt: NOW_MS - 30 * DAY_MS}),
+        {conversationId: CHANNEL_ID, id: '8', keptAt: NOW_MS, messagetype: 'Text', content: 'reply', fromDisplayNameInToken: 'Bob', composetime: '2026-10-21T07:12:44.0960000Z'},
+    ]);
+    assert.ok(env.indexedDB.connections.every(connection => connection.closed));
+    assert.deepEqual(plain(await env.teamsGraph({action: 'keep'})), {ok: true, result: {kept: 0}});
+    assert.deepEqual(env.requests, []);
+});
+
+test('reads the text kept before a message was deleted and keeps the messages it reads', async () => {
+    const env = environment({routes: {
+        [`GET ${messagesUrl(CHAT_ID)}`]: jsonResponse(200, {messages: [
+            message('3', {content: '', properties: {deletetime: 1}}),
+            message('2', {content: '', properties: {deletetime: 1}}),
+            message('1', {messagetype: 'Text', content: 'a < b'}),
+        ]}),
+    }});
+    env.indexedDB.seed([keptMessage(CHAT_ID, '3', {content: '<p>Oups, mauvais fil</p>'}), keptMessage(CHAT_ID, '4', {messagetype: 'Text', content: 'autre'})]);
+    const outcome = await env.teamsGraph({action: 'read', conversationId: CHAT_ID});
+    assert.equal(outcome.ok, true, outcome.error);
+    assert.deepEqual(plain(outcome.result.messages), [
+        {id: '1', time: '2026-10-21T07:12:44.096Z', author: 'Alice', text: 'a < b'},
+        {id: '2', time: '2026-10-21T07:12:44.096Z', author: 'Alice', deleted: true},
+        {id: '3', time: '2026-10-21T07:12:44.096Z', author: 'Alice', deleted: true, html: '<p>Oups, mauvais fil</p>'},
+    ]);
+    assert.deepEqual(env.indexedDB.records().map(record => [record.id, record.content, record.keptAt]), [
+        ['1', 'a < b', NOW_MS],
+        ['3', '<p>Oups, mauvais fil</p>', NOW_MS - DAY_MS],
+        ['4', 'autre', NOW_MS - DAY_MS],
+    ]);
 });

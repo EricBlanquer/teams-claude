@@ -73,6 +73,8 @@
     var CHAT_LIST_ROW_SELECTOR = '.fui-TreeItemLayout';
     var CHAT_LIST_PREVIEW_PREFIX = 'message-preview-chat-list-item_';
     var CHAT_LIST_PREVIEW_SELECTOR = '[id^="' + CHAT_LIST_PREVIEW_PREFIX + '"]';
+    var CHAT_LIST_TIME_PREFIX = 'time-chat-list-item_';
+    var CHAT_LIST_TIME_SELECTOR = '[id^="' + CHAT_LIST_TIME_PREFIX + '"]';
     var THEME_PROVIDER_SELECTOR = '.fui-FluentProvider';
     var FULL_MESSAGE_TYPES = ['Text', 'RichText', 'RichText/Html'];
     var MESSAGE_TOOLTIP_ID = 'teams-assistant-message-tooltip';
@@ -80,6 +82,7 @@
     var MESSAGE_TOOLTIP_TITLE = 'Message complet';
     var MESSAGE_TOOLTIP_FAILED = 'Message complet indisponible\u00A0: ';
     var MESSAGE_TOOLTIP_SEPARATOR = ' \u00B7 ';
+    var MESSAGE_TOOLTIP_DELETED = 'Message supprim\u00E9';
     var MESSAGE_TOOLTIP_SHOW_DELAY_MS = 400;
     var MESSAGE_TOOLTIP_HIDE_DELAY_MS = 200;
     var MESSAGE_TOOLTIP_CACHE_SIZE = 100;
@@ -105,6 +108,14 @@
         radius: ['--borderRadiusMedium', '4px'],
         font: ['--fontFamilyBase', '"Segoe UI",system-ui,sans-serif'],
     };
+    var KEPT_DATABASE = 'teams-assistant-kept-messages';
+    var KEPT_DATABASE_VERSION = 1;
+    var KEPT_STORE = 'messages';
+    var KEPT_KEY = ['conversationId', 'id'];
+    var KEPT_TIME_INDEX = 'keptAt';
+    var KEPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+    var KEPT_FIELDS = ['messagetype', 'content', 'imdisplayname', 'fromDisplayNameInToken', 'composetime', 'originalarrivaltime'];
+    var THREAD_SEPARATOR = ';';
     var SELF_CHAT_ID = '48:notes';
     var MISSING_USER_STATUSES = [403, 404];
     var NAME_BOUNDARY = '(?![\\p{L}\\p{N}])';
@@ -540,7 +551,78 @@
         return shareUrl ? {name: name, shareUrl: String(shareUrl), authorId: author} : {name: name};
     }
 
-    function messageSummary(message, me) {
+    function storeResult(request) {
+        return new Promise(function(resolve, reject) {
+            request.onsuccess = function() { resolve(request.result); };
+            request.onerror = function() { reject(request.error); };
+        });
+    }
+
+    function transactionEnd(transaction) {
+        return new Promise(function(resolve, reject) {
+            transaction.oncomplete = resolve;
+            transaction.onabort = function() { reject(transaction.error || new Error('The kept messages transaction was aborted')); };
+        });
+    }
+
+    async function keptMessageStore(mode, use) {
+        var opening = indexedDB.open(KEPT_DATABASE, KEPT_DATABASE_VERSION);
+        opening.onupgradeneeded = function() {
+            opening.result.createObjectStore(KEPT_STORE, {keyPath: KEPT_KEY}).createIndex(KEPT_TIME_INDEX, KEPT_TIME_INDEX);
+        };
+        var database = await storeResult(opening);
+        try {
+            var transaction = database.transaction(KEPT_STORE, mode);
+            return (await Promise.all([use(transaction.objectStore(KEPT_STORE)), transactionEnd(transaction)]))[0];
+        } finally {
+            database.close();
+        }
+    }
+
+    function conversationKey(conversationId) {
+        return String(conversationId).split(THREAD_SEPARATOR)[0];
+    }
+
+    function keptRecord(conversationId, message, keptAt) {
+        var properties = message.properties || {};
+        if (!message.id || !message.content || properties.deletetime || !USER_MESSAGE_TYPE.test(message.messagetype || '')) return null;
+        var record = {conversationId: conversationKey(conversationId), id: String(message.id), keptAt: keptAt};
+        KEPT_FIELDS.forEach(function(field) {
+            if (message[field]) record[field] = message[field];
+        });
+        return record;
+    }
+
+    async function keepMessages(entries) {
+        var keptAt = Date.now();
+        var records = entries.map(function(entry) { return keptRecord(entry.conversationId, entry.message || {}, keptAt); }).filter(Boolean);
+        await keptMessageStore('readwrite', function(store) {
+            records.forEach(function(record) { store.put(record); });
+            var expired = store.index(KEPT_TIME_INDEX).openCursor(IDBKeyRange.upperBound(keptAt - KEPT_RETENTION_MS, true));
+            expired.onsuccess = function() {
+                var cursor = expired.result;
+                if (!cursor) return;
+                cursor.delete();
+                cursor.continue();
+            };
+        });
+        return records.length;
+    }
+
+    async function keptMessages(conversationId, ids) {
+        var wanted = ids.filter(Boolean).map(String);
+        if (!wanted.length) return new Map();
+        var records = await keptMessageStore('readonly', function(store) {
+            return Promise.all(wanted.map(function(id) { return storeResult(store.get([conversationKey(conversationId), id])); }));
+        });
+        return new Map(records.filter(Boolean).map(function(record) { return [record.id, record]; }));
+    }
+
+    function addContent(summary, message) {
+        summary[message.messagetype === PLAIN_TEXT_MESSAGE_TYPE ? 'text' : 'html'] = message.content || '';
+    }
+
+    function messageSummary(message, me, kept) {
         var properties = message.properties || {};
         var author = authorId(message);
         var summary = {
@@ -553,10 +635,11 @@
         if (cleanName(properties.subject)) summary.subject = cleanName(properties.subject);
         if (properties.deletetime) {
             summary.deleted = true;
+            if (kept.has(String(message.id))) addContent(summary, kept.get(String(message.id)));
             return summary;
         }
         if (properties.edittime) summary.edited = true;
-        summary[message.messagetype === PLAIN_TEXT_MESSAGE_TYPE ? 'text' : 'html'] = message.content || '';
+        addContent(summary, message);
         var files = attachedFiles(properties.files)
             .map(function(file) { return attachedFile(file, author); })
             .filter(Boolean);
@@ -614,10 +697,14 @@
             next = backward && backward !== next ? backward : null;
         }
         var selected = start ? await startingMessages(clients, target, start, messages, limit) : messages.sort(creationOrder).slice(0, limit).reverse();
+        await keepMessages(messages.concat(selected).map(function(message) { return {conversationId: target.conversationId, message: message}; }));
+        var kept = await keptMessages(target.conversationId, selected
+            .filter(function(message) { return (message.properties || {}).deletetime; })
+            .map(function(message) { return message.id; }));
         return Object.assign(publicTarget(target), {
             threadId: threadId || undefined,
             messages: selected.map(function(message) {
-                var summary = messageSummary(message, me);
+                var summary = messageSummary(message, me, kept);
                 if (message === start) summary.target = true;
                 return summary;
             }),
@@ -1252,15 +1339,21 @@
     function chatListEntry(target) {
         var row = target && typeof target.closest === 'function' ? target.closest(CHAT_LIST_ROW_SELECTOR) : null;
         var preview = row ? row.querySelector(CHAT_LIST_PREVIEW_SELECTOR) : null;
-        return preview ? {row: row, preview: preview, conversationId: preview.id.slice(CHAT_LIST_PREVIEW_PREFIX.length)} : null;
+        if (preview) return {row: row, marker: preview, conversationId: preview.id.slice(CHAT_LIST_PREVIEW_PREFIX.length)};
+        var time = row ? row.querySelector(CHAT_LIST_TIME_SELECTOR) : null;
+        return time ? {row: row, marker: time, conversationId: time.id.slice(CHAT_LIST_TIME_PREFIX.length)} : null;
     }
 
     async function fetchLastMessage(conversationId) {
         var clients = {chat: await accessToken(CHAT_SERVICE_RESOURCE), chatService: chatServiceUrl()};
         var conversation = await chatServiceRequest(clients, conversationPath(conversationId) + '?view=' + CONVERSATION_VIEW);
-        var message = conversation.lastMessage || {};
-        if (FULL_MESSAGE_TYPES.indexOf(message.messagetype) === -1 || !message.content) return null;
+        var last = conversation.lastMessage || {};
+        var deleted = !last.content;
+        var message = deleted ? (await keptMessages(conversationId, [last.id])).get(String(last.id)) : last;
+        if (!message || FULL_MESSAGE_TYPES.indexOf(message.messagetype) === -1 || !message.content) return null;
+        if (!deleted) await keepMessages([{conversationId: conversationId, message: message}]);
         return {
+            deleted: deleted,
             author: cleanName(message.imdisplayname || message.fromDisplayNameInToken) || null,
             time: isoTime(message.composetime) || isoTime(message.originalarrivaltime),
             html: message.messagetype === PLAIN_TEXT_MESSAGE_TYPE ? escapeHtml(message.content).replace(/\n/g, '<br>') : message.content,
@@ -1268,10 +1361,10 @@
     }
 
     function lastMessage(state, entry) {
-        var previewText = entry.preview.textContent;
+        var markerText = entry.marker.textContent;
         var cached = state.cache.get(entry.conversationId);
-        if (cached && cached.previewText === previewText) return cached.message;
-        cached = {previewText: previewText, message: fetchLastMessage(entry.conversationId)};
+        if (cached && cached.markerText === markerText) return cached.message;
+        cached = {markerText: markerText, message: fetchLastMessage(entry.conversationId)};
         state.cache.delete(entry.conversationId);
         state.cache.set(entry.conversationId, cached);
         if (state.cache.size > MESSAGE_TOOLTIP_CACHE_SIZE) state.cache.delete(state.cache.keys().next().value);
@@ -1312,7 +1405,7 @@
 
     function tooltipHeader(message) {
         var time = message.time ? new Date(message.time).toLocaleString(undefined, MESSAGE_TOOLTIP_TIME_FORMAT) : null;
-        return [message.author, time].filter(Boolean).join(MESSAGE_TOOLTIP_SEPARATOR);
+        return [message.deleted ? MESSAGE_TOOLTIP_DELETED : null, message.author, time].filter(Boolean).join(MESSAGE_TOOLTIP_SEPARATOR);
     }
 
     function replaceMissingImages(content) {
@@ -1482,6 +1575,7 @@
             }
             if (request.action === 'chats') return {ok: true, result: await listConversations(request)};
             if (request.action === 'read') return {ok: true, result: await readMessages(request)};
+            if (request.action === 'keep') return {ok: true, result: {kept: await keepMessages(request.messages || [])}};
             if (request.action === 'images') return {ok: true, result: await downloadImages(request)};
             if (request.action === 'files') return {ok: true, result: await downloadFiles(request)};
             if (request.action === 'preview') return {ok: true, result: await previewMessage(request)};

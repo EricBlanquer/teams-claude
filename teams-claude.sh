@@ -110,6 +110,13 @@ pkill -f "^python3 $SCRIPT_DIR/ng_chat.py( |$)" 2>/dev/null
 nohup python3 "$SCRIPT_DIR/ng_chat.py" --port "$DEBUG_PORT" \
     >> "$HOME/.cache/teams-claude/ng-chat.log" 2>&1 < /dev/null &
 
+# Keep the messages Teams receives, so that a message deleted by its author stays readable
+pkill -f "^python3 $SCRIPT_DIR/message_keeper.py( |$)" 2>/dev/null
+if [ "${TEAMS_CLAUDE_KEEP_MESSAGES:-1}" != 0 ]; then
+    nohup python3 "$SCRIPT_DIR/message_keeper.py" --port "$DEBUG_PORT" \
+        >> "$HOME/.cache/teams-claude/message-keeper.log" 2>&1 < /dev/null &
+fi
+
 # Prepare the Codex prompt and launcher used inside the PTY. Inline configuration
 # overrides the user's regular Chrome MCP so this session controls Teams on port 9333.
 TEAMS_PROMPT=$(<"$SCRIPT_DIR/teams-codex.md")
