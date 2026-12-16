@@ -1881,12 +1881,21 @@
         };
     }
 
+    function fitFrame(frame, content) {
+        frame.style.height = content.documentElement.scrollHeight + 'px';
+    }
+
+    function fitFrames(container) {
+        Array.from(container.querySelectorAll('iframe')).forEach(function(frame) {
+            var content = frameDocument(frame, frame.src);
+            if (content) fitFrame(frame, content);
+        });
+    }
+
     function greyedMessage(header, preview, look, urls) {
         var container = pageElement('div', '');
         container.append(pageElement('p', 'margin:0 0 2px;font-size:12px;font-style:italic;color:' + look.theme.secondary + ';', header));
-        var shown = messageFrame(preview.html, look.theme, DELETED_MESSAGE_STYLES, header, function(frame, content) {
-            frame.style.height = content.documentElement.scrollHeight + 'px';
-        });
+        var shown = messageFrame(preview.html, look.theme, DELETED_MESSAGE_STYLES, header, fitFrame);
         urls.push(shown.url);
         container.append(shown.frame);
         return container;
@@ -2031,6 +2040,13 @@
         if (counter.textContent !== count) counter.textContent = count;
     }
 
+    function applyHiddenState(state) {
+        state.blocks.forEach(function(entry) {
+            entry.block.hidden = state.hidden;
+            if (!state.hidden) fitFrames(entry.block);
+        });
+    }
+
     function deletedToggle(state) {
         installThreadStyles();
         var button = pageElement('button', '');
@@ -2041,7 +2057,7 @@
             state.hidden = !state.hidden;
             if (state.hidden) localStorage.setItem(DELETED_HIDDEN_KEY, DELETED_HIDDEN_VALUE);
             else localStorage.removeItem(DELETED_HIDDEN_KEY);
-            state.blocks.forEach(function(entry) { entry.block.hidden = state.hidden; });
+            applyHiddenState(state);
             updateDeletedToggle(state);
         });
         return button;
@@ -2138,7 +2154,7 @@
             state = {format: DELETED_MESSAGES_FORMAT, deleted: new Set(), blocks: new Map(), histories: new Map(), records: [], edited: [], signature: null};
         }
         state.hidden = hiddenDeletedMessages();
-        state.blocks.forEach(function(entry) { entry.block.hidden = state.hidden; });
+        applyHiddenState(state);
         state.observer = new MutationObserver(function() { scheduleDeletedMessages(state); });
         state.observer.observe(document.body, {childList: true, subtree: true});
         window[DELETED_MESSAGES_STATE] = state;

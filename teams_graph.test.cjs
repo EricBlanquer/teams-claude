@@ -2860,6 +2860,12 @@ test('a button of the conversation header hides or shows the deleted messages, a
     assert.deepEqual(blocks().map(block => block.hidden), [false, false]);
     assert.deepEqual(toggleState(button), ['Messages supprimés (2)', 'true', 'Masquer les messages supprimés', '2']);
     assert.deepEqual(env.writes.slice(1), [['teams-assistant-deleted-messages-hidden', null]]);
+    const frame = loadFrame(env, blocks()[0], 30);
+    frame.style.height = '0px';
+    await settle();
+    env.reinstall();
+    await settle();
+    assert.equal(frame.style.height, '30px');
 });
 
 test('the deleted messages stay hidden after a reload when they were hidden, and the button follows the header Teams redraws', async () => {
@@ -2872,6 +2878,13 @@ test('the deleted messages stay hidden after a reload when they were hidden, and
     const block = runway.children.find(child => child.hasAttribute(DELETED_ATTRIBUTE));
     assert.equal(block.hidden, true);
     assert.deepEqual(toggleState(first.children[0]), ['Messages supprimés (1)', 'false', 'Afficher les messages supprimés', '1']);
+    const frame = loadFrame(env, block, 0);
+    assert.equal(frame.style.height, '0px');
+    frame.contentDocument.documentElement.scrollHeight = 48;
+    first.children[0].dispatch('click');
+    assert.deepEqual([block.hidden, frame.style.height], [false, '48px']);
+    first.children[0].dispatch('click');
+    assert.equal(block.hidden, true);
     first.remove();
     const second = headerToolbar(env);
     await refreshPane(env);
