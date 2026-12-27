@@ -99,8 +99,9 @@ if ! curl -fsS --max-time 1 "http://127.0.0.1:${TEAMS_TERMINAL_PORT}/health" 2>/
         >> "$HOME/.cache/teams-claude/terminal-server.log" 2>&1 < /dev/null &
 fi
 
-# Launch Teams with remote debugging
-$TEAMS_CMD &>/dev/null &
+# Launch Teams with remote debugging, without the fast color clears of the Intel Mesa
+# driver, which leave fragments of the message toolbar on screen; other drivers ignore it
+env INTEL_DEBUG="${INTEL_DEBUG-nofc}" $TEAMS_CMD &>/dev/null &
 TEAMS_PID=$!
 echo "Teams launched (PID $TEAMS_PID), injection will happen in background..."
 
