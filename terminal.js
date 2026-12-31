@@ -26,7 +26,12 @@
     var CHAT_LIST_TIME_PREFIX = 'time-chat-list-item_';
     var SESSION_MARK_SHAPE = 'display:inline-block;box-sizing:border-box;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;';
     var SESSION_INDICATOR_BASE = 'content:"";' + SESSION_MARK_SHAPE;
-    var SESSION_INDICATOR_STYLES = {live: 'border:2px solid #7c6cf0;', working: 'background:#d97706;'};
+    var SESSION_PULSE = 'teams-assistant-session-pulse';
+    var SESSION_PULSE_RULE = '@media (prefers-reduced-motion:no-preference){@keyframes ' + SESSION_PULSE + '{50%{opacity:0.35;transform:scale(0.75);}}}';
+    var SESSION_INDICATOR_STYLES = {
+        live: 'border:2px solid #8a8a8a;',
+        working: 'background:#3b82f6;animation:' + SESSION_PULSE + ' 1.6s ease-in-out infinite;'
+    };
     var SESSION_STATE_WORDS = {live: 'running', working: 'working'};
     var HIDDEN_MARK = 'display:none;';
     var CLAUDE_WORKING_TITLE = /^[\u25A0-\u25FF]\uFE0F?\s/;
@@ -98,10 +103,10 @@
                 if (combined[conversationId] !== SESSION_WORKING) combined[conversationId] = sessionStates[provider][conversationId];
             });
         });
-        return Object.keys(combined).sort().map(function(conversationId) {
+        return [SESSION_PULSE_RULE].concat(Object.keys(combined).sort().map(function(conversationId) {
             return '[id=' + cssString(CHAT_LIST_TIME_PREFIX + conversationId) + ']::before{' +
                 SESSION_INDICATOR_BASE + SESSION_INDICATOR_STYLES[combined[conversationId]] + '}';
-        }).join('\n');
+        })).join('\n');
     }
 
     function renderSessionIndicators() {

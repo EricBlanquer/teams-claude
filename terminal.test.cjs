@@ -8,6 +8,8 @@ const source = fs.readFileSync(`${__dirname}/terminal.js`, 'utf8');
 const CHAT_A = {kind: 'chat', conversationId: '19:alice@unq.gbl.spaces', threadType: 'OneOnOneChat', title: 'Alice'};
 const CHAT_B = {kind: 'chat', conversationId: "19:o'brien@thread.v2", threadType: 'GroupChat', title: 'Projet'};
 const START_TIME = 1_800_000_000_000;
+const PULSE_RULE = '@media (prefers-reduced-motion:no-preference){@keyframes teams-assistant-session-pulse{50%{opacity:0.35;transform:scale(0.75);}}}';
+const WORKING_STYLE = 'background:#3b82f6;animation:teams-assistant-session-pulse 1.6s ease-in-out infinite;';
 
 function threadLaunch(provider, conversation, extra = '') {
     const quoted = value => `'${value.replace(/'/g, "'\\''")}'`;
@@ -134,7 +136,7 @@ function environment(savedProvider, legacy = false, {threadSessions = false, dis
     const sessions = (provider = 'claude') => JSON.parse(storage.get(`teams-${provider}-thread-sessions`) || '{}');
     const flush = () => timers.filter(timer => !timer.cleared).forEach(timer => { timer.cleared = true; timer.handler(); });
     const indicatorStyle = () => document.getElementById('teams-assistant-session-indicators');
-    const indicators = () => Object.fromEntries((indicatorStyle()?.textContent || '').split('\n').filter(Boolean).map(rule => {
+    const indicators = () => Object.fromEntries((indicatorStyle()?.textContent || '').split('\n').filter(rule => rule && rule !== PULSE_RULE).map(rule => {
         const [, id, declarations] = /^\[id="time-chat-list-item_(.*)"\]::before\{(.*)\}$/.exec(rule);
         return [id, declarations.includes('background:') ? 'working' : 'live'];
     }));
@@ -636,9 +638,9 @@ test('the chat list marks the conversations of live Claude sessions and those Cl
     env.sockets[0].open();
     assert.equal(env.indicatorStyle(), undefined);
     env.flush();
-    assert.equal(env.indicatorStyle().textContent,
+    assert.equal(env.indicatorStyle().textContent, PULSE_RULE + '\n' +
         '[id="time-chat-list-item_19:alice@unq.gbl.spaces"]::before{content:"";display:inline-block;box-sizing:border-box;' +
-        'width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;border:2px solid #7c6cf0;}');
+        'width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:middle;border:2px solid #8a8a8a;}');
     assert.ok(env.document.head.children.includes(env.indicatorStyle()));
     const claude = env.terminals[0];
     claude.titleHandler('Claude Code');
@@ -700,7 +702,7 @@ test('one indicator per conversation shows work by either assistant, and a repla
     env.terminals[1].oscHandlers[7501]('state=idle:app=codex');
     env.flush();
     assert.deepEqual(env.indicators(), {[CHAT_A.conversationId]: 'working'});
-    assert.equal(env.indicatorStyle().textContent.split('\n').length, 1);
+    assert.equal(env.indicatorStyle().textContent.split('\n').length, 2);
     env.terminals[0].titleHandler('✳ Analyse');
     env.terminals[1].oscHandlers[7501]('state=working:app=codex');
     env.flush();
@@ -718,7 +720,8 @@ test('one indicator per conversation shows work by either assistant, and a repla
     env.sockets[3].open();
     env.terminals[3].titleHandler('◐ Citation');
     env.flush();
-    assert.match(env.indicatorStyle().textContent, /\[id="time-chat-list-item_19:a\\"b\\\\c@thread\.v2"\]::before\{[^}]*background:#d97706;\}/);
+    const quotedRule = env.indicatorStyle().textContent.split('\n').find(rule => rule.startsWith('[id="time-chat-list-item_19:a\\"b\\\\c@thread.v2"]::before{'));
+    assert.ok(quotedRule.endsWith(WORKING_STYLE + '}'));
     env.sockets.slice(1).forEach(socket => socket.onclose());
     env.flush();
     assert.deepEqual(env.indicators(), {});
@@ -730,7 +733,7 @@ test('the switch button marks the session the other assistant keeps for the disp
     const mark = target => {
         const style = switchTo(target).children[0].style;
         if (style.display === 'none') return null;
-        return style.background === '#d97706' ? 'working' : style.border === '2px solid #7c6cf0' ? 'live' : 'unknown';
+        return style.background === '#3b82f6' && style.animation ? 'working' : style.border === '2px solid #8a8a8a' ? 'live' : 'unknown';
     };
     assert.equal(switchTo('codex').textContent, '⇄ Codex');
     assert.equal(mark('codex'), null);
